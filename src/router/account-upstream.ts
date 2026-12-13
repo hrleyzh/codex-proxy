@@ -18,6 +18,8 @@ export type AccountOptions = {
   fastest?: boolean;
   standard?: boolean;
   reasoningEffort?: string;
+  /** Serves Codex's native tool endpoints (image generation, web search) when the client's own login is not entitled to them. */
+  hostedTools?: boolean;
   refresh?: () => Promise<void>;
   /** Rewrites the profile's models cache through native Codex. Defaults to a native `model/list`. */
   catalog?: () => Promise<void>;
@@ -179,6 +181,29 @@ export class AccountUpstream {
     return (url, init) => this.route(url, init, upstream);
   }
   fetch: UpstreamFetch = (url, init) => this.route(url, init, this.upstream);
+  get prefix(): string { return this.options.prefix; }
+  get servesHostedTools(): boolean { return this.options.hostedTools === true; }
+  /** A native tool request (no model to rewrite) sent with this account's credentials; one forced refresh on 401. */
+  async hostedTool(url: string, init: RequestInit): Promise<Response> {
+    const target = new URL(url);
+    if (target.origin !== 'https://chatgpt.com' || !target.pathname.startsWith('/backend-api/codex/')) {
+      throw new BackendError('Secondary credentials require the native Codex backend');
+    }
+    const signal = init.signal ?? undefined;
+    const send = async (force: boolean) => {
+      const identity = await abortable(this.ready(force), signal);
+      const headers = new Headers(init.headers);
+      headers.set('authorization', `Bearer ${identity.token}`);
+      headers.set('chatgpt-account-id', identity.account);
+      headers.delete('content-length');
+      return this.upstream(url, { ...init, headers });
+    };
+    const response = await send(false);
+    if (response.status !== 401) return response;
+    await response.body?.cancel();
+    logSafe('account-unauthorized', { account: this.options.prefix, refreshed: true });
+    return send(true);
+  }
   private async route(url: string, init: RequestInit, upstream: UpstreamFetch): Promise<Response> {
     const body = requestJson(init);
     if (!record(body)) return upstream(url, init);

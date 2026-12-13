@@ -154,10 +154,10 @@ describe('buildCatalog', () => {
 });
 
 test('additional native account configuration rejects collisions and invalid routing policy', () => {
-  const entry = { home: '/third', prefix: 'extra', label: 'Extra', fastest: true, reasoningEffort: 'high', models: ['gpt-demo'], expectedEmail: 'extra@example.com', expectedAccountId: 'space' };
+  const entry = { home: '/third', prefix: 'extra', label: 'Extra', fastest: true, hostedTools: true, reasoningEffort: 'high', models: ['gpt-demo'], expectedEmail: 'extra@example.com', expectedAccountId: 'space' };
   const configured = (entries: unknown) => loadConfig({ HOME: '/h', ACCOUNT_CODEX_HOME: '/second', ACCOUNT_MODEL_PREFIX: 'team', ADDITIONAL_CODEX_ACCOUNTS: JSON.stringify(entries) });
   expect(configured([entry]).additionalAccounts[0]).toMatchObject(entry);
-  for (const entries of [{}, [entry, entry], [{ ...entry, home: '/second' }], [{ ...entry, prefix: 'team' }], [{ ...entry, reasoningEffort: 'invalid' }], [{ ...entry, fastest: 'yes' }], [{ ...entry, models: ['claude-other'] }]]) expect(() => configured(entries)).toThrow();
+  for (const entries of [{}, [entry, entry], [{ ...entry, home: '/second' }], [{ ...entry, prefix: 'team' }], [{ ...entry, reasoningEffort: 'invalid' }], [{ ...entry, fastest: 'yes' }], [{ ...entry, hostedTools: 'yes' }], [{ ...entry, models: ['claude-other'] }]]) expect(() => configured(entries)).toThrow();
 });
 
 test('standard policy can be selected for secondary and additional accounts', () => {

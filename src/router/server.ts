@@ -522,14 +522,18 @@ export function startRouter(options: RouterOptions) {
     if (req.method !== 'POST') return invalidRequest('Unsupported method', 405);
     try {
       const idle = idleDeadline(req.signal, timeoutMs);
-      const response = await watchBody(upstreamFetch(UPSTREAM_URL + url.pathname.slice(3) + url.search, {
-        method: 'POST',
-        headers: upstreamHeaders(req.headers),
-        body: req.body,
-        signal: idle.signal,
-        redirect: 'error',
-      }), idle);
-      return relay(response);
+      const target = UPSTREAM_URL + url.pathname.slice(3) + url.search;
+      const fallback = accounts.find(account => account.servesHostedTools);
+      // Buffered only when another account may need to resend it (multipart edits stay within MAX_BODY_BYTES).
+      const body = fallback ? await req.arrayBuffer() : req.body;
+      const init = { method: 'POST', headers: upstreamHeaders(req.headers), body, signal: idle.signal, redirect: 'error' } satisfies RequestInit;
+      const response = await watchBody(upstreamFetch(target, init), idle);
+      // A login without the entitlement (a Free plan) is refused outright; the designated account serves it instead.
+      if (!fallback || (response.status !== 401 && response.status !== 403)) return relay(response);
+      await response.body?.cancel().catch(() => {});
+      logSafe('hosted-tool-fallback', { account: fallback.prefix, status: response.status, path_chars: url.pathname.length });
+      const retry = idleDeadline(req.signal, timeoutMs);
+      return relay(await watchBody(fallback.hostedTool(target, { ...init, signal: retry.signal }), retry));
     } catch {
       return invalidRequest('OpenAI tool request failed; retry', 503);
     }

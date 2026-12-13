@@ -39,6 +39,7 @@ function additionalAccounts(env: Env, codexHome: string): (AccountOptions & { la
     if (entry.fastest !== undefined && typeof entry.fastest !== 'boolean') throw new Error('Invalid additional account fastest policy');
     if (entry.standard !== undefined && typeof entry.standard !== 'boolean') throw new Error('Invalid additional account standard policy');
     if (entry.standard === true && entry.fastest === true) throw new Error('Conflicting additional account speed policies');
+    if (entry.hostedTools !== undefined && typeof entry.hostedTools !== 'boolean') throw new Error('Invalid additional account hostedTools policy');
     if (entry.reasoningEffort !== undefined && (typeof entry.reasoningEffort !== 'string' || !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(entry.reasoningEffort))) throw new Error('Invalid additional account reasoning effort');
     const models = entry.models;
     if (models !== undefined && (!Array.isArray(models) || !models.length || models.some(model => typeof model !== 'string' || !/^gpt-[a-z0-9][a-z0-9.-]*$/.test(model)))) throw new Error('Additional account models must contain native GPT model slugs');
@@ -48,6 +49,7 @@ function additionalAccounts(env: Env, codexHome: string): (AccountOptions & { la
       expectedAccountId: typeof entry.expectedAccountId === 'string' ? entry.expectedAccountId : undefined,
       fastest: entry.fastest === true,
       standard: entry.standard === true,
+      hostedTools: entry.hostedTools === true,
       reasoningEffort: typeof entry.reasoningEffort === 'string' ? entry.reasoningEffort : undefined,
       models: Array.isArray(models) ? models as string[] : undefined,
     };

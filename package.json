@@ -21,7 +21,8 @@
     "typecheck": "tsc --noEmit",
     "check": "tsc --noEmit && knip && bun test --parallel=6",
     "knip": "knip",
-    "prepare": "git config core.hooksPath scripts/git-hooks"
+    "prepare": "git config core.hooksPath scripts/git-hooks",
+    "imagegen-mcp": "bun src/mcp/imagegen.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
