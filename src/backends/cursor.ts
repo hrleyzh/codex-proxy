@@ -151,6 +151,9 @@ export function sanitizeCursorInput(input: unknown, mapImage?: (part: JsonRecord
 // Cursor caps a single append at 50 MiB. Leave room for SDK framing and tool schemas.
 // Count base64 as sent, not decoded pixels or a token estimate.
 const APPEND_BUDGET = 32 * 1024 * 1024;
+// Small encoded images can still exhaust the model's visual context. This is a
+// replay policy for tool history, not a provider limit or a cap on user uploads.
+const REPLAY_TOOL_IMAGES = 24;
 const cursorOverflow = (reason: string) => CONTEXT_OVERFLOW_TEXT.test(reason) || /append data exceeds maximum size of \d+ bytes/i.test(reason);
 
 /** Fit only the SDK copy. The original history still identifies continuations and remains replayable. */
@@ -159,7 +162,7 @@ export async function cursorPrompt(request: ResponsesRequest, budget: number, si
   const size = (prompt: typeof prepared) => Buffer.byteLength(JSON.stringify(prompt.prompt))
     + prompt.images.reduce((sum, image) => sum + image.source.data.length + 64, 0);
   const before = size(prepared);
-  if (before <= budget) return prepared;
+  if (before <= budget && prepared.images.length <= REPLAY_TOOL_IMAGES) return prepared;
   if (!prepared.images.length || !Array.isArray(request.input)) throw contextOverflowError('Cursor');
 
   // The sanitizer and preparePrompt visit the same inline parts in transcript order. Keep
@@ -173,6 +176,15 @@ export async function cursorPrompt(request: ResponsesRequest, budget: number, si
   const replacements = new Map<number, JsonRecord>();
   const lengths = prepared.images.map(image => image.source.data.length);
   let remaining = before, omitted = 0;
+  const omitToolImage = (i: number) => {
+    remaining -= lengths[i]!;
+    replacements.set(i, { type: 'input_text', text: '[tool image omitted for Cursor context]' });
+    omitted++;
+  };
+  // Remove old screenshots before spending time converting them. The indices
+  // still refer to the full, unmodified transcript, including user attachments.
+  for (const i of tools.splice(0, Math.max(0, tools.length - REPLAY_TOOL_IMAGES))) omitToolImage(i);
+  if (!omitted && remaining <= budget) return prepared;
   const preview = 192 * 1024;
   // Try older tool screenshots first. Bound submissions to the shared image converter even
   // when a replay includes hundreds of images. A failed conversion keeps the original for now.
@@ -190,13 +202,11 @@ export async function cursorPrompt(request: ResponsesRequest, budget: number, si
       }));
     }
   }
-  // Only fall back to explicit omissions after trying previews. A tool result retains
+  // Omit more tool images only if previews still do not fit. A tool result retains
   // its text and position; a user attachment is never removed to make a replay fit.
   for (const i of tools) {
     if (remaining <= budget) break;
-    remaining -= lengths[i]!;
-    replacements.set(i, { type: 'input_text', text: '[tool image omitted for Cursor size limit]' });
-    omitted++;
+    omitToolImage(i);
   }
   index = 0;
   const input = sanitizeCursorInput(request.input, part => replacements.get(index++) ?? part).input as ResponsesRequest['input'];

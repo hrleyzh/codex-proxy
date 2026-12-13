@@ -198,6 +198,23 @@ test('a large tool batch takes the bounded replay path before answering the held
   expect(results[1]).toBe(image);
 }));
 
+test('a replay below the byte limit bounds tool images without counting user references', async () => {
+  const image = (data: string) => ({ type: 'input_image', image_url: 'data:image/png;base64,' + data });
+  const shots = Array.from({ length: 26 }, (_, i) => Buffer.from([i]).toString('base64'));
+  const input = [
+    { role: 'user', content: [image('AAAA')] },
+    { type: 'custom_tool_call_output', call_id: 'old', output: [{ type: 'input_text', text: 'retain this' }, ...shots.slice(0, 3).map(image)] },
+    { role: 'user', content: [image('BBBB')] },
+    { type: 'function_call_output', call_id: 'new', output: shots.slice(3).map(image) },
+  ];
+  const before = JSON.stringify(input);
+  const fitted = await cursorPrompt({ model: 'kimi-k3', input }, 1024 * 1024, new AbortController().signal);
+  expect(fitted.images.map(i => i.source.data)).toEqual(['AAAA', shots[2], 'BBBB', ...shots.slice(3)]);
+  expect(fitted.prompt.match(/tool image omitted/g)).toHaveLength(2);
+  expect(fitted.prompt).toContain('retain this');
+  expect(JSON.stringify(input)).toBe(before);
+});
+
 test('replay keeps references and recent images in order without changing history or dropping text', async () => {
   const url = 'data:image/png;base64,' + 'A'.repeat(4096);
   const input = [

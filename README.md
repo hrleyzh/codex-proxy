@@ -378,7 +378,9 @@ go back to the model to fix and never reach Codex. Tool results keep inline imag
 model's thinking stream into Codex as they are written.
 
 Cursor limits each append to 50 MiB. The router budgets 32 MiB for a replay, leaving room for
-SDK overhead. An oversized batch of tool results also takes the replay path. Older tool images
+SDK overhead. An oversized batch of tool results also takes the replay path. Even small images
+use visual context, so replays keep at most the 24 most recent tool images, marking older ones
+in place. User images do not count toward that limit. If still over budget, older tool images
 become smaller JPEG previews first, then user attachments if necessary. If previews cannot fit
 or conversion is unavailable, the router marks omitted tool images in place, oldest first.
 It never removes user images or tool text to fit the budget. If that still exceeds the budget,
