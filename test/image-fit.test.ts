@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { deflateSync } from 'node:zlib';
+import { cursorPrompt } from '../src/backends/cursor';
 import { claudeMessages } from '../src/backends/claude';
 import { fitImage, imageDimensions, IMAGE_FIT_BASE64_LIMIT, IMAGE_FIT_MAX_EDGE } from '../src/protocol/image-fit';
 import type { ResponsesRequest } from '../src/protocol/types';
@@ -118,4 +119,19 @@ test('Claude history carries a fitted image instead of an oversized one', async 
   const block = turns[0]!.content[0]!;
   // Not decodable as an image, so it cannot shrink: it becomes a note rather than a request Anthropic refuses.
   expect(block).toMatchObject({ type: 'text', text: expect.stringContaining('image omitted') });
+});
+
+test.if(process.platform === 'darwin')('a replay can shrink an old screenshot without losing the latest one', async () => {
+  const data = png(900, 900).toString('base64');
+  expect(data.length).toBeGreaterThan(192 * 1024);
+  const image = { type: 'input_image', image_url: 'data:image/png;base64,' + data };
+  const request = { model: 'kimi-k3', input: [
+    { type: 'function_call_output', call_id: 'old', output: [image] },
+    { role: 'user', content: [image] },
+  ] };
+  const result = await cursorPrompt(request, data.length + 200 * 1024, new AbortController().signal);
+  expect(result.images).toHaveLength(2);
+  expect(result.images[0]!.source.media_type).toBe('image/jpeg');
+  expect(result.images[0]!.source.data.length).toBeLessThanOrEqual(192 * 1024);
+  expect(result.images[1]!.source.data).toBe(data);
 });

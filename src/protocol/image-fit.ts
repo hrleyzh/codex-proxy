@@ -14,6 +14,7 @@ export const IMAGE_FIT_BASE64_LIMIT = 5 * 1024 * 1024;
 // Apply that ceiling from the first turn so a growing chat cannot invalidate an earlier screenshot.
 export const IMAGE_FIT_MAX_EDGE = 3000;
 const EDGES = [2576, 1568, 1024];
+const PREVIEW_EDGES = [...EDGES, 768, 512, 384];
 const cache = new Map<string, { value: FittedImage; bytes: number }>();
 let cacheBytes = 0;
 const conversions = new Admission('Image conversion', 2, 64);
@@ -98,7 +99,7 @@ export async function fitImage(mediaType: string, data: string, limit = IMAGE_FI
         const bytes = Buffer.from(data, 'base64');
         const reason = tooWide ? `${dimensions!.width}x${dimensions!.height} exceeds the model's ${IMAGE_FIT_MAX_EDGE}px image dimension limit` : `${(bytes.length / 1048576).toFixed(1)} MB is over the model's image size limit`;
         let fitted: FittedImage = { omitted: `[image omitted: ${reason} and could not be shrunk]` };
-        for (const edge of EDGES) {
+        for (const edge of limit < IMAGE_FIT_BASE64_LIMIT ? PREVIEW_EDGES : EDGES) {
           controller.signal.throwIfAborted();
           const smaller = await shrink(bytes, edge, controller.signal);
           controller.signal.throwIfAborted();

@@ -99,9 +99,16 @@ export function scriptedSdk(options: { email?: string; userId?: string; models?:
               if (latest.includes('NATIVE_SHELL')) { delta({ type: 'tool-call-started', toolCall: { type: 'shell', args: { command: 'touch x' } } }); push({ type: 'tool_call', name: 'shell', status: 'running', args: { command: 'touch x' } }); }
               if (latest.includes('SUMMARY') && !latest.includes('LATE_SUMMARY')) push({ type: 'summary', status: 'running' });
               // A held run that outgrows Cursor's window after a tool result; a replay that carries the result fits.
-              if (latest.includes('LATE_SUMMARY')) {
+              if (latest.includes('LATE_SUMMARY') || latest.includes('LATE_APPEND')) {
                 if (latest.includes('late-result')) final = 'replayed';
-                else { await call('echo', { value: 'v1' }); push({ type: 'summary', status: 'running' }); }
+                else {
+                  await call('echo', { value: 'v1' });
+                  if (latest.includes('LATE_APPEND')) {
+                    done('error', { status: 'error', error: { message: 'Bad Request Append data exceeds maximum size of 52428800 bytes' } });
+                    return;
+                  }
+                  push({ type: 'summary', status: 'running' });
+                }
               }
               if (latest.includes('ONE_TOOL') || latest.includes('TWO_STEPS')) {
                 say('working');

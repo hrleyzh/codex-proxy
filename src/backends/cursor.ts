@@ -11,6 +11,7 @@ import { nonNegativeInt, positiveInt } from '../env';
 import { isRecord, sha256, type JsonRecord } from '../json';
 import { logSafe } from '../log';
 import { functionTools, rawInputTools } from '../protocol/native-tools';
+import { fitImage } from '../protocol/image-fit';
 import { responseObject } from '../protocol/output';
 import { imageUrl, isImagePart, preparePrompt, requestToPrompt, requestTools, toolDescriptors, validateControls } from '../protocol/prompt';
 import type { OutputSink, ProxyOutput, ResponsesBody, ResponsesRequest } from '../protocol/types';
@@ -107,10 +108,10 @@ const isInlineImage = (value: JsonRecord, legacyComputerOutput: boolean): boolea
  * Cursor cannot replay OpenAI-encrypted reasoning, compaction summaries or non-image attachments. Rather
  * than refusing the whole turn (which breaks mid-thread model switches from a GPT backend), drop the opaque
  * history items and replace unsupported media parts with a short text placeholder so the model knows
- * something was omitted. Inline images survive untouched. Returns the sanitized input plus a count of what
+ * something was omitted. Inline images survive untouched unless mapped for a bounded replay. Returns the sanitized input plus a count of what
  * changed for logging. Copy only changed branches: replaying a long history must not clone all its tool data.
  */
-export function sanitizeCursorInput(input: unknown): { input: unknown; dropped: number; replaced: number } {
+export function sanitizeCursorInput(input: unknown, mapImage?: (part: JsonRecord) => JsonRecord): { input: unknown; dropped: number; replaced: number } {
   const stats = { dropped: 0, replaced: 0 };
   const walk = (value: unknown, legacyComputerOutput = false): unknown => {
     if (Array.isArray(value)) {
@@ -123,7 +124,7 @@ export function sanitizeCursorInput(input: unknown): { input: unknown; dropped: 
     }
     if (!isRecord(value)) return value;
     if (isImagePart(value, legacyComputerOutput)) {
-      if (isInlineImage(value, legacyComputerOutput)) return value;
+      if (isInlineImage(value, legacyComputerOutput)) return mapImage?.(value) ?? value;
       stats.replaced++; return OMITTED_MEDIA;
     }
     if (MEDIA_PART_TYPES.has(String(value.type))) { stats.replaced++; return OMITTED_MEDIA; }
@@ -145,6 +146,65 @@ export function sanitizeCursorInput(input: unknown): { input: unknown; dropped: 
     items?.push(child);
   }
   return { input: items ?? input, ...stats };
+}
+
+// Cursor caps a single append at 50 MiB. Leave room for SDK framing and tool schemas.
+// Count base64 as sent, not decoded pixels or a token estimate.
+const APPEND_BUDGET = 32 * 1024 * 1024;
+const cursorOverflow = (reason: string) => CONTEXT_OVERFLOW_TEXT.test(reason) || /append data exceeds maximum size of \d+ bytes/i.test(reason);
+
+/** Fit only the SDK copy. The original history still identifies continuations and remains replayable. */
+export async function cursorPrompt(request: ResponsesRequest, budget: number, signal: AbortSignal) {
+  const prepared = preparePrompt(request);
+  const size = (prompt: typeof prepared) => Buffer.byteLength(JSON.stringify(prompt.prompt))
+    + prompt.images.reduce((sum, image) => sum + image.source.data.length + 64, 0);
+  const before = size(prepared);
+  if (before <= budget) return prepared;
+  if (!prepared.images.length || !Array.isArray(request.input)) throw contextOverflowError('Cursor');
+
+  // The sanitizer and preparePrompt visit the same inline parts in transcript order. Keep
+  // replacements positional: two occurrences of the same screenshot can have different priority.
+  const tools: number[] = [], references: number[] = [];
+  let index = 0;
+  for (const item of request.input) {
+    const group = TOOL_RESULTS.has(item.type ?? '') ? tools : references;
+    sanitizeCursorInput(item, part => { group.push(index++); return part; });
+  }
+  const replacements = new Map<number, JsonRecord>();
+  const lengths = prepared.images.map(image => image.source.data.length);
+  let remaining = before, omitted = 0;
+  const preview = 192 * 1024;
+  // Try older tool screenshots first. Bound submissions to the shared image converter even
+  // when a replay includes hundreds of images. A failed conversion keeps the original for now.
+  for (const group of [tools, references]) {
+    const large = group.filter(i => lengths[i]! > preview);
+    for (let at = 0; remaining > budget && at < large.length; at += 4) {
+      await Promise.all(large.slice(at, at + 4).map(async i => {
+        const { media_type, data } = prepared.images[i]!.source;
+        const fitted = await fitImage(media_type, data, preview, undefined, signal);
+        if ('data' in fitted) {
+          remaining -= data.length - fitted.data.length;
+          lengths[i] = fitted.data.length;
+          replacements.set(i, { type: 'input_image', image_url: 'data:' + fitted.mediaType + ';base64,' + fitted.data });
+        }
+      }));
+    }
+  }
+  // Only fall back to explicit omissions after trying previews. A tool result retains
+  // its text and position; a user attachment is never removed to make a replay fit.
+  for (const i of tools) {
+    if (remaining <= budget) break;
+    remaining -= lengths[i]!;
+    replacements.set(i, { type: 'input_text', text: '[tool image omitted for Cursor size limit]' });
+    omitted++;
+  }
+  index = 0;
+  const input = sanitizeCursorInput(request.input, part => replacements.get(index++) ?? part).input as ResponsesRequest['input'];
+  const fitted = preparePrompt({ ...request, input });
+  const after = size(fitted);
+  logSafe('cursor-replay-fit', { before, after, resized: replacements.size - omitted, omitted });
+  if (after > budget) throw contextOverflowError('Cursor');
+  return fitted;
 }
 
 // Native tool calls: Codex's tools are the only callable tools, so the prompt only says who runs them.
@@ -169,7 +229,7 @@ export function cursorFailure(error: unknown): Error {
   const record = isRecord(error) ? error : {};
   const name = error instanceof Error ? error.name : String(record.name ?? '');
   const message = short(error instanceof Error ? error.message : String(record.message ?? ''));
-  if (CONTEXT_OVERFLOW_TEXT.test(message)) return contextOverflowError('Cursor');
+  if (cursorOverflow(message)) return contextOverflowError('Cursor');
   if (name === 'NetworkError' || transportError(error)?.reconnectable) return new ProxyTransportError();
   const status = typeof record.status === 'number' ? `HTTP ${record.status}` : '';
   const code = typeof record.code === 'string' ? record.code.replace(/[^a-z_]/gi, '').slice(0, 64) : '';
@@ -259,7 +319,7 @@ export function finishedRun(result: unknown, selection: JsonRecord): JsonRecord 
   if (run.status !== 'finished') {
     const error = isRecord(run.error) ? run.error : {};
     const reason = typeof error.message === 'string' && error.message.trim() ? short(error.message) : undefined;
-    if (reason && CONTEXT_OVERFLOW_TEXT.test(reason)) throw contextOverflowError('Cursor');
+    if (reason && cursorOverflow(reason)) throw contextOverflowError('Cursor');
     const cancelled = run.status === 'cancelled';
     const transient = !cancelled && (!reason || TRANSIENT_RUN_ERROR.test(reason));
     logSafe('cursor-unfinished', { status: String(run.status ?? 'missing').slice(0, 20), code: typeof error.code === 'string' ? error.code.slice(0, 40) : null, reason_bytes: reason?.length ?? 0, transient });
@@ -507,7 +567,21 @@ class CursorRuntime {
       void this.endRun(session, 'The conversation changed; this run was replaced');
       return undefined;
     }
-    return { session, results: new Map(suffix.map(item => [item.call_id!, toolResult(item)])) };
+    const results = new Map(suffix.map(item => [item.call_id!, toolResult(item)]));
+    // A single parallel batch can also exceed the append cap. Replay the completed calls
+    // and their results through the same fitter before answering any SDK callback.
+    let bytes = 0;
+    for (const result of results.values()) {
+      bytes += 32;
+      for (const part of result.content) {
+        bytes += part.type === 'image' ? part.data.length + 64 : Buffer.byteLength(JSON.stringify(part));
+      }
+    }
+    if (bytes > APPEND_BUDGET) {
+      void this.endRun(session, 'Tool results need a bounded replay');
+      return undefined;
+    }
+    return { session, results };
   }
 
   private async startRun(request: ResponsesRequest, selection: JsonRecord, signature: string, signal: AbortSignal, sink: OutputSink | undefined): Promise<RunSession> {
@@ -539,12 +613,14 @@ class CursorRuntime {
       const customTools = Object.fromEntries(Object.entries(tools.definitions).map(([name, tool]) => [name, {
         description: tool.description, inputSchema: tool.inputSchema, execute: (args: unknown) => run.call(name, args),
       }]));
-      const prepared = preparePrompt(request);
+      const rules = nativeRules(rawInputTools(tools.byKey), request.parallel_tool_calls === false);
+      const list = nativeToolList(tools.definitions);
+      const reminder = 'Use real MCP tool calls for actions. Never print serialized tool calls or CallDynamicTool markup as assistant text; printed markup does not execute a tool.';
+      const overhead = Buffer.byteLength(JSON.stringify([rules, list, reminder, tools.definitions]));
+      const prepared = await cursorPrompt(request, APPEND_BUDGET - overhead, signal);
       const images = prepared.images.map(image => ({ data: image.source.data, mimeType: image.source.media_type }));
       if (images.length) logSafe('cursor-images-attached', { count: images.length });
-      const text = [nativeRules(rawInputTools(tools.byKey), request.parallel_tool_calls === false), nativeToolList(tools.definitions), prepared.prompt,
-        'Use real MCP tool calls for actions. Never print serialized tool calls or CallDynamicTool markup as assistant text; printed markup does not execute a tool.',
-      ].filter(Boolean).join('\n\n');
+      const text = [rules, list, prepared.prompt, reminder].filter(Boolean).join('\n\n');
       const current = session;
       const onDelta = ({ update }: { update: unknown }) => {
         if (current.ended || signal.aborted) return;

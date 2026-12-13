@@ -377,6 +377,13 @@ other tool event stops the turn. Function arguments that miss a required field o
 go back to the model to fix and never reach Codex. Tool results keep inline images. Text and the
 model's thinking stream into Codex as they are written.
 
+Cursor limits each append to 50 MiB. The router budgets 32 MiB for a replay, leaving room for
+SDK overhead. An oversized batch of tool results also takes the replay path. Older tool images
+become smaller JPEG previews first, then user attachments if necessary. If previews cannot fit
+or conversion is unavailable, the router marks omitted tool images in place, oldest first.
+It never removes user images or tool text to fit the budget. If that still exceeds the budget,
+Codex gets a context overflow. Only the outgoing copy changes; chat history stays intact.
+
 A run continues only when its model parameters, instructions, tools, credential and complete
 model-visible history prefix are unchanged and the request answers exactly the held calls; anything
 else (a user message mid-run, a tool search, a rotated login) cancels it and replays the history in a

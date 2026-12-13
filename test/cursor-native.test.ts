@@ -7,6 +7,7 @@ import type { JsonRecord } from '../src/json';
 import { responseObject } from '../src/protocol/output';
 import type { ProxyOutput, ResponseInputItem, ResponsesRequest, ToolCall } from '../src/protocol/types';
 import { scriptedCursor } from './cursor-sdk-fixture';
+import { cursorFailure, cursorPrompt } from '../src/backends/cursor';
 import { NativeRun } from '../src/backends/cursor-native';
 import { BackendError } from '../src/backends/contract';
 
@@ -163,6 +164,60 @@ test('a held run that reaches Cursor\'s summary replays the Codex history in a f
   expect(done).toMatchObject({ text: 'replayed', toolCalls: [] });
   expect(find(f, 'send')).toHaveLength(2);
 }));
+
+const appendError = 'Bad Request Append data exceeds maximum size of 52428800 bytes';
+
+test('an append error on a held run replays its completed tool result once', () => fixture(async f => {
+  const first = request('LATE_APPEND');
+  const calling = await f.backend.run(first);
+  expect(calling.toolCalls).toHaveLength(1);
+  const done = await f.backend.run(nextTurn(first, calling, ['late-result']));
+  expect(done).toMatchObject({ text: 'replayed', toolCalls: [] });
+  expect(find(f, 'send')).toHaveLength(2);
+}));
+
+test('a fresh append refusal is a terminal overflow, not an invalid prompt or retry loop', () => fixture(async f => {
+  f.state.result = () => ({ status: 'error', error: { message: appendError } });
+  await expect(f.backend.run(request('PLAIN'))).rejects.toMatchObject({ code: 'context_length_exceeded' });
+  expect(f.count('send')).toBe(1);
+  expect(cursorFailure(new Error(appendError))).toMatchObject({ code: 'context_length_exceeded' });
+}));
+
+test('a large tool batch takes the bounded replay path before answering the held call', () => fixture(async f => {
+  const first = request('LATE_SUMMARY');
+  const calling = await f.backend.run(first);
+  const image = { type: 'input_image', image_url: 'data:image/png;base64,' + 'A'.repeat(128 * 1024) };
+  const results = [{ type: 'input_text', text: 'late-result' }, ...Array(257).fill(image)];
+  const done = await f.backend.run(nextTurn(first, calling, [results]));
+  expect(done).toMatchObject({ text: 'replayed', toolCalls: [] });
+  const sends = find(f, 'send');
+  expect(sends).toHaveLength(2);
+  expect(sends[1]?.text).toContain('tool image omitted');
+  expect(sends[1]?.images).toBeLessThan(256);
+  expect(sends[1]?.images).toBeGreaterThan(0);
+  expect(results[1]).toBe(image);
+}));
+
+test('replay keeps references and recent images in order without changing history or dropping text', async () => {
+  const url = 'data:image/png;base64,' + 'A'.repeat(4096);
+  const input = [
+    { role: 'user', content: [{ type: 'input_image', image_url: url }] },
+    { type: 'computer_call_output', call_id: 'old', output: { image_url: url } },
+    { type: 'custom_tool_call_output', call_id: 'recent', output: [{ type: 'text', text: 'result retained' }, { type: 'image', data: 'B'.repeat(4096) }] },
+    { role: 'user', content: 'hello' },
+  ];
+  const signal = new AbortController().signal;
+  const before = JSON.stringify(input);
+  const fitted = await cursorPrompt({ model: 'kimi-k3', input }, 9500, signal);
+  expect(fitted.images.map(i => i.source.data[0])).toEqual(['A', 'B']);
+  expect(fitted.prompt).toContain('tool image omitted');
+  expect(fitted.prompt).toContain('result retained');
+  expect(fitted.prompt).toContain('2 image(s)');
+  expect(fitted.prompt).toContain('hello');
+  expect(JSON.stringify(input)).toBe(before);
+  await expect(cursorPrompt({ model: 'kimi-k3', input }, 2000, signal)).rejects.toMatchObject({ code: 'context_length_exceeded' });
+  await expect(cursorPrompt({ model: 'kimi-k3', input: '界'.repeat(100) }, 250, signal)).rejects.toMatchObject({ code: 'context_length_exceeded' });
+});
 
 test('several tool steps in one run each become one Codex turn', () => fixture(async f => {
   const first = request('TWO_STEPS');
