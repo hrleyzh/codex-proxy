@@ -234,7 +234,9 @@ unmatched models keep their default. Every row then offers one effort, so the
 Codex picker opens straight on the model list instead of the effort slider.
 
 Only namespaced response-model calls use the secondary account. Native search/image
-passthrough endpoints retain primary-account routing. Native Codex owns token refresh
+passthrough endpoints use the primary account first; when that login is refused (401/403,
+as a Free plan is), an account marked `"hostedTools": true` in `ADDITIONAL_CODEX_ACCOUNTS`
+serves the same request instead. Native Codex owns token refresh
 in the isolated profile. Missing/mismatched auth or an unavailable secondary model
 fails without falling back to primary usage. Neither profile's credentials belong
 in this repository.
@@ -496,7 +498,7 @@ Everything has a default; set only what you need.
 | `ACCOUNT_EXPECTED_EMAIL` | unset | Optional secondary login identity pin |
 | `ACCOUNT_EXPECTED_WORKSPACE` | unset | Optional secondary workspace pin |
 | `ACCOUNT_SPEED_POLICY` | `client` | `client` preserves selection; `fastest` fixes the fastest cached tier; `standard` overrides saved Fast selections |
-| `ADDITIONAL_CODEX_ACCOUNTS` | `[]` | JSON array of additional native accounts: distinct `home`, `prefix`, `label`; optional `binary`, identity pins `expectedEmail` / `expectedAccountId`, `models`, `fastest`, and fixed `reasoningEffort` |
+| `ADDITIONAL_CODEX_ACCOUNTS` | `[]` | JSON array of additional native accounts: distinct `home`, `prefix`, `label`; optional `binary`, identity pins `expectedEmail` / `expectedAccountId`, `models`, `fastest`, fixed `reasoningEffort`, and `hostedTools` (serves native image/search routes the primary login is refused) |
 | `PRIMARY_SPEED_POLICY` | `client` | `client` preserves selection; `standard` fixes primary GPT to Standard |
 | `CATALOG_EFFORTS` | unset | `fragment=effort` pins, e.g. `claude=medium,gpt=high`; one effort per row |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Primary Claude login (Claude Code configuration directory); the router uses and refreshes it |
@@ -652,3 +654,20 @@ responsible for following each provider's terms.
 [MIT](LICENSE)
 
 Automatic account selection, including FIFO admission, waits at most 60 seconds for fresh usage or allowance before returning an actionable error. Usage endpoint HTTP 429 responses back off for at least 60 seconds, doubling up to five minutes and respecting longer Retry-After hints. Explicit account selections remain available when automatic usage telemetry is unavailable.
+
+## Image generation for every model
+
+Codex only offers its built-in image tool when its own login has a paid plan. `src/mcp/imagegen.ts`
+is a stdio MCP server with `generate_image` and `edit_image` (gpt-image-2) that call the router's
+image routes with the Codex login, so any model (Claude, GPT, Cursor) can make images and the
+router serves them from an entitled account. Images are saved under
+`$CODEX_HOME/generated_images/mcp/`. Register it in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.imagegen]
+command = "bun"
+args = ["run", "/path/to/codex-subscription-proxy/src/mcp/imagegen.ts"]
+tool_timeout_sec = 600
+```
+
+`CODEX_ROUTER_URL` overrides the router address (default `http://127.0.0.1:3468/v1`).

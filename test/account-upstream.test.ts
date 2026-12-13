@@ -448,3 +448,34 @@ test('standard catalog removes accelerated defaults for every configured account
     expect(rows.find(row => row.slug === slug)).toMatchObject({ default_service_tier: 'default', service_tiers: [], additional_speed_tiers: [] });
   }
 });
+
+test('native tool routes fall back to the hosted-tools account when the client login is refused', async () => {
+  const { home, options } = await fixture();
+  options.hostedTools = true;
+  await Bun.write(home + '/client.json', JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'primary-token', account_id: 'primary-space' } }));
+  await Bun.write(home + '/catalog.json', '{}');
+  const calls: { account: string | null; body: string; url: string }[] = [];
+  let primaryStatus = 403;
+  const server = startRouter({ port: 0, authFile: home + '/client.json', catalog: home + '/catalog.json', secondaryAccount: options,
+    upstreamFetch: async (url, init) => {
+      const req = new Request(url, init), account = req.headers.get('chatgpt-account-id');
+      calls.push({ account, body: await req.text(), url: String(url) });
+      if (account === 'primary-space') return new Response('{"detail":"Forbidden"}', { status: primaryStatus });
+      expect(req.headers.get('authorization')).toBe('Bearer ' + (await Bun.file(home + '/auth.json').json() as { tokens: { access_token: string } }).tokens.access_token);
+      return Response.json({ data: [{ b64_json: 'aW1n' }] });
+    },
+  });
+  const headers = { authorization: 'Bearer primary-token', 'chatgpt-account-id': 'primary-space', 'content-type': 'application/json' };
+  try {
+    const body = '{"model":"gpt-image-2","prompt":"fixture"}';
+    const response = await fetch(server.url + 'v1/images/generations', { method: 'POST', headers, body });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ data: [{ b64_json: 'aW1n' }] });
+    expect(calls.map(call => call.account)).toEqual(['primary-space', 'secondary-space']);
+    expect(calls.every(call => call.body === body && call.url === 'https://chatgpt.com/backend-api/codex/images/generations')).toBe(true);
+    // Anything other than an auth refusal (a moderation 400, say) is the client's answer and is not retried.
+    primaryStatus = 400; calls.length = 0;
+    expect((await fetch(server.url + 'v1/images/generations', { method: 'POST', headers, body })).status).toBe(400);
+    expect(calls).toHaveLength(1);
+  } finally { server.stop(true); }
+});
