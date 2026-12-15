@@ -385,8 +385,12 @@ use visual context, so replays keep at most the 24 most recent tool images, mark
 in place. User images do not count toward that limit. If still over budget, older tool images
 become smaller JPEG previews first, then user attachments if necessary. If previews cannot fit
 or conversion is unavailable, the router marks omitted tool images in place, oldest first.
-It never removes user images or tool text to fit the budget. If that still exceeds the budget,
-Codex gets a context overflow. Only the outgoing copy changes; chat history stays intact.
+For text-heavy replays near the model's context window (or if a fresh Cursor run still overflows),
+the router trims the outgoing copy by omitting oldest bulky tool outputs and tool call inputs while
+keeping user, assistant, developer, subagent messages and recent tool turns intact, and reports
+high token usage so Codex auto-compacts next. It never removes user images or user messages to fit.
+If that still exceeds the budget, Codex gets a context overflow. Only the outgoing copy changes;
+chat history stays intact.
 
 A run continues only when its model parameters, instructions, tools, credential and complete
 model-visible history prefix are unchanged and the request answers exactly the held calls; anything

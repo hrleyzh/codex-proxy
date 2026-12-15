@@ -14,7 +14,7 @@ import { functionTools, rawInputTools } from '../protocol/native-tools';
 import { fitImage } from '../protocol/image-fit';
 import { responseObject } from '../protocol/output';
 import { imageUrl, isImagePart, preparePrompt, requestToPrompt, requestTools, toolDescriptors, validateControls } from '../protocol/prompt';
-import type { OutputSink, ProxyOutput, ResponsesBody, ResponsesRequest } from '../protocol/types';
+import type { OutputSink, ProxyOutput, ResponseInputItem, ResponsesBody, ResponsesRequest } from '../protocol/types';
 import { abortable, ProxyTransportError, transportError } from '../transport';
 import { BackendError, CONTEXT_OVERFLOW_TEXT, contextOverflowError, estimateVisibleTokens, retryOnce, type SubscriptionBackend } from './contract';
 import { Admission } from './admission';
@@ -154,67 +154,208 @@ const APPEND_BUDGET = 32 * 1024 * 1024;
 // Small encoded images can still exhaust the model's visual context. This is a
 // replay policy for tool history, not a provider limit or a cap on user uploads.
 const REPLAY_TOOL_IMAGES = 24;
+// Code, diffs and JSON tool outputs tokenize denser than 4 bytes/token, and held Cursor runs
+// omit usage until the run ends. Estimate conservatively so Codex auto-compacts (~90% window)
+// before Cursor triggers its own internal summary (~3.33 bytes * window on 1M models).
+const CURSOR_ESTIMATE_BYTES_PER_TOKEN = 2.7;
+const TEXT_TRIGGER_BYTES_PER_TOKEN = 2.8;
+const TEXT_TARGET_BYTES_PER_TOKEN = 2.2;
+const RECENT_TOOL_ITEMS = 12;
+const MIN_TRIM_BYTES = 256;
+const RECENT_TRUNCATE_EDGE = 2048;
+const TEXT_PARTS = new Set(['input_text', 'output_text', 'text']);
+const TRIMMABLE_RESULTS = new Set(['function_call_output', 'custom_tool_call_output', 'computer_call_output']);
+const TRIMMABLE_CALLS = new Set(['function_call', 'custom_tool_call']);
+const OMITTED_TOOL_OUTPUT = '[tool output omitted for Cursor context]';
+const OMITTED_TOOL_INPUT = '[tool input omitted for Cursor context]';
+const OMITTED_TOOL_ARGS = '{"omitted":"tool arguments omitted for Cursor context"}';
 const cursorOverflow = (reason: string) => CONTEXT_OVERFLOW_TEXT.test(reason) || /append data exceeds maximum size of \d+ bytes/i.test(reason);
 
+type TextLimits = { trigger: number; target: number };
+
+function modelWindow(model: string): number {
+  return Object.hasOwn(CURSOR_MODELS, model) ? CURSOR_MODELS[model as CursorModel].window : 200_000;
+}
+
+function textLimitsFor(model: string, overhead: number, budget: number): TextLimits {
+  const window = modelWindow(model);
+  const trigger = Math.max(1, Math.min(budget, Math.floor(window * TEXT_TRIGGER_BYTES_PER_TOKEN) - overhead));
+  const target = Math.max(1, Math.min(trigger, Math.floor(window * TEXT_TARGET_BYTES_PER_TOKEN) - overhead));
+  return { trigger, target };
+}
+
+function trimTextValue(text: string, keepEdges: boolean): { text: string; saved: number } | undefined {
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (!keepEdges) {
+    if (bytes <= MIN_TRIM_BYTES) return undefined;
+    const saved = bytes - Buffer.byteLength(OMITTED_TOOL_OUTPUT, 'utf8');
+    return saved > 0 ? { text: OMITTED_TOOL_OUTPUT, saved } : undefined;
+  }
+  if (text.length <= RECENT_TRUNCATE_EDGE * 2 + 128) return undefined;
+  const clipped = `${text.slice(0, RECENT_TRUNCATE_EDGE)}\n...[tool output truncated for Cursor context]...\n${text.slice(-RECENT_TRUNCATE_EDGE)}`;
+  const saved = bytes - Buffer.byteLength(clipped, 'utf8');
+  return saved > 0 ? { text: clipped, saved } : undefined;
+}
+
+function trimResultItem(item: ResponseInputItem, keepEdges: boolean): { item: ResponseInputItem; saved: number } | undefined {
+  if (!TRIMMABLE_RESULTS.has(item.type ?? '')) return undefined;
+  const legacy = item.type === 'computer_call_output';
+  if (typeof item.output === 'string') {
+    const trimmed = trimTextValue(item.output, keepEdges);
+    return trimmed ? { item: { ...item, output: trimmed.text }, saved: trimmed.saved } : undefined;
+  }
+  if (Array.isArray(item.output)) {
+    let saved = 0;
+    let next: unknown[] | undefined;
+    for (let index = 0; index < item.output.length; index++) {
+      const part = item.output[index];
+      if (typeof part === 'string') {
+        const trimmed = trimTextValue(part, keepEdges);
+        if (trimmed) { next ??= item.output.slice(); next[index] = trimmed.text; saved += trimmed.saved; }
+      } else if (isRecord(part) && !isImagePart(part, legacy) && TEXT_PARTS.has(String(part.type)) && typeof part.text === 'string') {
+        const trimmed = trimTextValue(part.text, keepEdges);
+        if (trimmed) { next ??= item.output.slice(); next[index] = { ...part, text: trimmed.text }; saved += trimmed.saved; }
+      }
+    }
+    return next && saved > 0 ? { item: { ...item, output: next }, saved } : undefined;
+  }
+  if (isRecord(item.output) && !isImagePart(item.output, legacy)) {
+    const trimmed = trimTextValue(JSON.stringify(item.output), keepEdges);
+    return trimmed ? { item: { ...item, output: trimmed.text }, saved: trimmed.saved } : undefined;
+  }
+  return undefined;
+}
+
+function trimCallItem(item: ResponseInputItem): { item: ResponseInputItem; saved: number } | undefined {
+  if (item.type === 'custom_tool_call' && typeof item.input === 'string') {
+    const bytes = Buffer.byteLength(item.input, 'utf8');
+    if (bytes <= MIN_TRIM_BYTES) return undefined;
+    const saved = bytes - Buffer.byteLength(OMITTED_TOOL_INPUT, 'utf8');
+    return saved > 0 ? { item: { ...item, input: OMITTED_TOOL_INPUT }, saved } : undefined;
+  }
+  if (item.type === 'function_call' && typeof item.arguments === 'string') {
+    const bytes = Buffer.byteLength(item.arguments, 'utf8');
+    if (bytes <= MIN_TRIM_BYTES) return undefined;
+    const saved = bytes - Buffer.byteLength(OMITTED_TOOL_ARGS, 'utf8');
+    return saved > 0 ? { item: { ...item, arguments: OMITTED_TOOL_ARGS }, saved } : undefined;
+  }
+  return undefined;
+}
+
+function hasTrimmableToolHistory(input: ResponsesRequest['input']): boolean {
+  if (!Array.isArray(input)) return false;
+  return input.some(item => !!trimResultItem(item, false) || !!trimCallItem(item));
+}
+
 /** Fit only the SDK copy. The original history still identifies continuations and remains replayable. */
-export async function cursorPrompt(request: ResponsesRequest, budget: number, signal: AbortSignal) {
+export async function cursorPrompt(request: ResponsesRequest, budget: number, signal: AbortSignal, textLimits?: TextLimits) {
   const prepared = preparePrompt(request);
   const size = (prompt: typeof prepared) => Buffer.byteLength(JSON.stringify(prompt.prompt))
     + prompt.images.reduce((sum, image) => sum + image.source.data.length + 64, 0);
   const before = size(prepared);
-  if (before <= budget && prepared.images.length <= REPLAY_TOOL_IMAGES) return prepared;
-  if (!prepared.images.length || !Array.isArray(request.input)) throw contextOverflowError('Cursor');
+  const limits = textLimits ?? textLimitsFor(request.model, 0, budget);
+  let workingInput = request.input;
+  let working = prepared;
 
-  // The sanitizer and preparePrompt visit the same inline parts in transcript order. Keep
-  // replacements positional: two occurrences of the same screenshot can have different priority.
-  const tools: number[] = [], references: number[] = [];
-  let index = 0;
-  for (const item of request.input) {
-    const group = TOOL_RESULTS.has(item.type ?? '') ? tools : references;
-    sanitizeCursorInput(item, part => { group.push(index++); return part; });
-  }
-  const replacements = new Map<number, JsonRecord>();
-  const lengths = prepared.images.map(image => image.source.data.length);
-  let remaining = before, omitted = 0;
-  const omitToolImage = (i: number) => {
-    remaining -= lengths[i]!;
-    replacements.set(i, { type: 'input_text', text: '[tool image omitted for Cursor context]' });
-    omitted++;
-  };
-  // Remove old screenshots before spending time converting them. The indices
-  // still refer to the full, unmodified transcript, including user attachments.
-  for (const i of tools.splice(0, Math.max(0, tools.length - REPLAY_TOOL_IMAGES))) omitToolImage(i);
-  if (!omitted && remaining <= budget) return prepared;
-  const preview = 192 * 1024;
-  // Try older tool screenshots first. Bound submissions to the shared image converter even
-  // when a replay includes hundreds of images. A failed conversion keeps the original for now.
-  for (const group of [tools, references]) {
-    const large = group.filter(i => lengths[i]! > preview);
-    for (let at = 0; remaining > budget && at < large.length; at += 4) {
-      await Promise.all(large.slice(at, at + 4).map(async i => {
-        const { media_type, data } = prepared.images[i]!.source;
-        const fitted = await fitImage(media_type, data, preview, undefined, signal);
-        if ('data' in fitted) {
-          remaining -= data.length - fitted.data.length;
-          lengths[i] = fitted.data.length;
-          replacements.set(i, { type: 'input_image', image_url: 'data:' + fitted.mediaType + ';base64,' + fitted.data });
+  if (prepared.images.length > REPLAY_TOOL_IMAGES || (before > budget && prepared.images.length > 0)) {
+    if (!Array.isArray(request.input)) throw contextOverflowError('Cursor');
+    // The sanitizer and preparePrompt visit the same inline parts in transcript order. Keep
+    // replacements positional: two occurrences of the same screenshot can have different priority.
+    const tools: number[] = [], references: number[] = [];
+    let index = 0;
+    for (const item of request.input) {
+      const group = TOOL_RESULTS.has(item.type ?? '') ? tools : references;
+      sanitizeCursorInput(item, part => { group.push(index++); return part; });
+    }
+    const replacements = new Map<number, JsonRecord>();
+    const lengths = prepared.images.map(image => image.source.data.length);
+    let remaining = before, omitted = 0;
+    const omitToolImage = (i: number) => {
+      remaining -= lengths[i]!;
+      replacements.set(i, { type: 'input_text', text: '[tool image omitted for Cursor context]' });
+      omitted++;
+    };
+    // Remove old screenshots before spending time converting them. The indices
+    // still refer to the full, unmodified transcript, including user attachments.
+    for (const i of tools.splice(0, Math.max(0, tools.length - REPLAY_TOOL_IMAGES))) omitToolImage(i);
+    if (omitted || remaining > budget) {
+      const preview = 192 * 1024;
+      // Try older tool screenshots first. Bound submissions to the shared image converter even
+      // when a replay includes hundreds of images. A failed conversion keeps the original for now.
+      for (const group of [tools, references]) {
+        const large = group.filter(i => lengths[i]! > preview);
+        for (let at = 0; remaining > budget && at < large.length; at += 4) {
+          await Promise.all(large.slice(at, at + 4).map(async i => {
+            const { media_type, data } = prepared.images[i]!.source;
+            const fitted = await fitImage(media_type, data, preview, undefined, signal);
+            if ('data' in fitted) {
+              remaining -= data.length - fitted.data.length;
+              lengths[i] = fitted.data.length;
+              replacements.set(i, { type: 'input_image', image_url: 'data:' + fitted.mediaType + ';base64,' + fitted.data });
+            }
+          }));
         }
-      }));
+      }
+      // Omit more tool images only if previews still do not fit. A tool result retains
+      // its text and position; a user attachment is never removed to make a replay fit.
+      for (const i of tools) {
+        if (remaining <= budget) break;
+        omitToolImage(i);
+      }
+      index = 0;
+      workingInput = sanitizeCursorInput(request.input, part => replacements.get(index++) ?? part).input as ResponsesRequest['input'];
+      working = preparePrompt({ ...request, input: workingInput });
+      const after = size(working);
+      logSafe('cursor-replay-fit', { before, after, resized: replacements.size - omitted, omitted });
     }
   }
-  // Omit more tool images only if previews still do not fit. A tool result retains
-  // its text and position; a user attachment is never removed to make a replay fit.
-  for (const i of tools) {
-    if (remaining <= budget) break;
-    omitToolImage(i);
+
+  const textBefore = Buffer.byteLength(working.prompt, 'utf8');
+  const encodedBefore = Buffer.byteLength(JSON.stringify(working.prompt));
+  const imageBytes = working.images.reduce((sum, image) => sum + image.source.data.length + 64, 0);
+  const overText = textBefore > limits.trigger;
+  const overWire = encodedBefore + imageBytes > budget;
+  if (!overText && !overWire) return { ...working, trimmed: false };
+  if (!Array.isArray(workingInput)) throw contextOverflowError('Cursor');
+
+  // Fit an oversized text replay by omitting oldest bulky tool outputs (then tool call inputs)
+  // while keeping user, assistant, developer, subagent messages and the newest tool turns intact.
+  const wireTextTarget = Math.max(1, budget - imageBytes - Math.max(0, encodedBefore - textBefore));
+  const target = Math.min(limits.target, wireTextTarget);
+  const copy = workingInput.slice();
+  const resultIndices: number[] = [], callIndices: number[] = [];
+  for (let i = 0; i < copy.length; i++) {
+    const type = copy[i]?.type ?? '';
+    if (TRIMMABLE_RESULTS.has(type)) resultIndices.push(i);
+    else if (TRIMMABLE_CALLS.has(type)) callIndices.push(i);
   }
-  index = 0;
-  const input = sanitizeCursorInput(request.input, part => replacements.get(index++) ?? part).input as ResponsesRequest['input'];
-  const fitted = preparePrompt({ ...request, input });
-  const after = size(fitted);
-  logSafe('cursor-replay-fit', { before, after, resized: replacements.size - omitted, omitted });
-  if (after > budget) throw contextOverflowError('Cursor');
-  return fitted;
+  const oldResults = resultIndices.slice(0, Math.max(0, resultIndices.length - RECENT_TOOL_ITEMS));
+  const recentResults = resultIndices.slice(Math.max(0, resultIndices.length - RECENT_TOOL_ITEMS));
+  const oldCalls = callIndices.slice(0, Math.max(0, callIndices.length - RECENT_TOOL_ITEMS));
+  const recentCalls = callIndices.slice(Math.max(0, callIndices.length - RECENT_TOOL_ITEMS));
+  let remaining = textBefore, omitted = 0, truncated = 0;
+  const applyTrim = (indices: number[], trim: (item: ResponseInputItem) => { item: ResponseInputItem; saved: number } | undefined, kind: 'omitted' | 'truncated') => {
+    for (const i of indices) {
+      if (remaining <= target) break;
+      const next = trim(copy[i]!);
+      if (!next) continue;
+      copy[i] = next.item;
+      remaining -= next.saved;
+      if (kind === 'omitted') omitted++;
+      else truncated++;
+    }
+  };
+  applyTrim(oldResults, item => trimResultItem(item, false), 'omitted');
+  applyTrim(oldCalls, trimCallItem, 'omitted');
+  applyTrim(recentResults, item => trimResultItem(item, true), 'truncated');
+  applyTrim(recentResults, item => trimResultItem(item, false), 'omitted');
+  applyTrim(recentCalls, trimCallItem, 'omitted');
+  const fitted = preparePrompt({ ...request, input: copy });
+  const textAfter = Buffer.byteLength(fitted.prompt, 'utf8');
+  const totalAfter = size(fitted);
+  if (omitted || truncated) logSafe('cursor-replay-text-fit', { before: textBefore, after: textAfter, omitted, truncated });
+  if (textAfter > limits.target || totalAfter > budget) throw contextOverflowError('Cursor');
+  return { ...fitted, trimmed: omitted > 0 || truncated > 0 };
 }
 
 // Native tool calls: Codex's tools are the only callable tools, so the prompt only says who runs them.
@@ -353,6 +494,7 @@ type Spare = { agent: SdkAgent; dir: string };
 type RunSession = {
   run: NativeRun; spare: Spare; key: string; sdkRun?: SdkRun; signature: string; historyHash: string; historyLength: number;
   lastEvent: number; done: boolean; misaddressed?: number; heldSince?: number; expiry?: ReturnType<typeof setTimeout>; ended?: Promise<void>;
+  overhead: number; promptBytes: number; trimmed: boolean;
 };
 export type CursorBackend = SubscriptionBackend & { close(): Promise<void> };
 
@@ -511,36 +653,59 @@ class CursorRuntime {
     // Silence is measured from the request start until the run streams, so a hung setup is cut too.
     const idle = setInterval(() => { if (performance.now() - (session?.lastEvent ?? started) > idleMs) { timedOut = true; controller.abort(); } }, Math.min(1000, idleMs));
     try {
-      if (continuation) {
-        session = continuation.session;
-        clearTimeout(session.expiry);
-        for (const id of continuation.results.keys()) this.heldRuns.delete(id);
-        session.lastEvent = performance.now();
-        session.run.attach(sink);
-        session.run.answer(continuation.results);
-      } else {
-        session = await this.startRun(request, selection, signature, combined, sink);
-      }
-      setupMs = performance.now() - started;
+      const isOverflow = (error: unknown) => error instanceof BackendError && error.code === 'context_length_exceeded';
+      const runFresh = async (): Promise<{ active: RunSession; step: Awaited<ReturnType<NativeRun['next']>> }> => {
+        let sentBytes = 0;
+        try {
+          const active = await this.startRun(request, selection, signature, combined, sink, undefined, bytes => { sentBytes = bytes; });
+          session = active;
+          if (!setupMs) setupMs = performance.now() - started;
+          return { active, step: await active.run.next(combined) };
+        } catch (error) {
+          if (!isOverflow(error) || sink?.started || signal?.aborted || !hasTrimmableToolHistory(request.input) || sentBytes <= MIN_TRIM_BYTES) throw error;
+          const target = Math.max(1, Math.floor(sentBytes * 0.6));
+          logSafe('cursor-overflow-trim', { before: sentBytes, target });
+          if (session) { await this.endRun(session, 'Cursor run exceeded context; trimming tool history'); session = undefined; }
+          const active = await this.startRun(request, selection, signature, combined, sink, { trigger: target, target });
+          session = active;
+          return { active, step: await active.run.next(combined) };
+        }
+      };
+      let active: RunSession;
       let step: Awaited<ReturnType<NativeRun['next']>>;
-      try { step = await session.run.next(combined); } catch (error) {
-        // A held run keeps everything Cursor saw (its thinking, unsanitized results), so it can reach
-        // Cursor's own summarization while Codex's history still fits. Replay that history in a fresh run;
-        // only a fresh run that overflows is a real context overflow.
-        if (!continuation || !(error instanceof BackendError) || error.code !== 'context_length_exceeded' || sink?.started || signal?.aborted) throw error;
-        logSafe('cursor-overflow-replay', {});
-        await this.endRun(session, 'Cursor run reached its context limit; replaying');
-        session = await this.startRun(request, selection, signature, combined, sink);
-        step = await session.run.next(combined);
+      if (continuation) {
+        active = continuation.session;
+        session = active;
+        clearTimeout(active.expiry);
+        for (const id of continuation.results.keys()) this.heldRuns.delete(id);
+        active.lastEvent = performance.now();
+        active.run.attach(sink);
+        active.run.answer(continuation.results);
+        setupMs = performance.now() - started;
+        try { step = await active.run.next(combined); } catch (error) {
+          // A held run keeps everything Cursor saw (its thinking, unsanitized results), so it can reach
+          // Cursor's own summarization while Codex's history still fits. Replay that history in a fresh run;
+          // if that still overflows with trimmable tool history, runFresh retries once trimmed.
+          if (!isOverflow(error) || sink?.started || signal?.aborted) throw error;
+          logSafe('cursor-overflow-replay', {});
+          await this.endRun(active, 'Cursor run reached its context limit; replaying');
+          session = undefined;
+          ({ active, step } = await runFresh());
+        }
+      } else {
+        ({ active, step } = await runFresh());
       }
       calls = step.calls.length;
-      const inputTokens = Math.max(estimateVisibleTokens(requestToPrompt(request)), usageTokens(step.usage)?.input ?? 0);
+      const rawPrompt = requestToPrompt(request);
+      const estimatedInput = Math.max(estimateVisibleTokens(rawPrompt), Math.ceil((Buffer.byteLength(rawPrompt, 'utf8') + active.overhead) / CURSOR_ESTIMATE_BYTES_PER_TOKEN));
+      const trimFloor = active.trimmed ? Math.ceil(modelWindow(request.model) * 0.92) : 0;
+      const inputTokens = Math.max(estimatedInput, trimFloor, usageTokens(step.usage)?.input ?? 0);
       const outputTokens = Math.max(estimateVisibleTokens(step.text + JSON.stringify(step.calls)), usageTokens(step.usage)?.output ?? 0);
       const cachedTokens = typeof step.usage?.cacheReadTokens === 'number' ? step.usage.cacheReadTokens : undefined;
       const reasoningTokens = typeof step.usage?.reasoningTokens === 'number' ? step.usage.reasoningTokens : undefined;
       const output: ProxyOutput = { text: step.text, toolCalls: step.calls, usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, ...(cachedTokens === undefined ? {} : { cachedTokens }), ...(reasoningTokens === undefined ? {} : { reasoningTokens }) } };
-      if (step.calls.length && Array.isArray(request.input)) this.holdRun(session, request, output, signature, sink);
-      else void this.endRun(session, 'Cursor turn finished');
+      if (step.calls.length && Array.isArray(request.input)) this.holdRun(active, request, output, signature, sink);
+      else void this.endRun(active, 'Cursor turn finished');
       success = true;
       return output;
     } catch (error) {
@@ -594,7 +759,7 @@ class CursorRuntime {
     return { session, results };
   }
 
-  private async startRun(request: ResponsesRequest, selection: JsonRecord, signature: string, signal: AbortSignal, sink: OutputSink | undefined): Promise<RunSession> {
+  private async startRun(request: ResponsesRequest, selection: JsonRecord, signature: string, signal: AbortSignal, sink: OutputSink | undefined, textLimits?: TextLimits, onPrepared?: (promptBytes: number) => void): Promise<RunSession> {
     await this.reclaimHeld();
     const key = readCursorKey(this.options);
     const sdk = await this.sdk();
@@ -618,7 +783,7 @@ class CursorRuntime {
       const run = new NativeRun(tools.byKey, nonNegativeInt('CURSOR_TOOL_SETTLE_MS', 25));
       // Attached before the send, so the first thinking reaches Codex too.
       run.attach(sink);
-      session = { run, spare, key, signature, historyHash: '', historyLength: 0, lastEvent: performance.now(), done: false };
+      session = { run, spare, key, signature, historyHash: '', historyLength: 0, lastEvent: performance.now(), done: false, overhead: 0, promptBytes: 0, trimmed: false };
       this.sessions.add(session);
       const customTools = Object.fromEntries(Object.entries(tools.definitions).map(([name, tool]) => [name, {
         description: tool.description, inputSchema: tool.inputSchema, execute: (args: unknown) => run.call(name, args),
@@ -627,7 +792,12 @@ class CursorRuntime {
       const list = nativeToolList(tools.definitions);
       const reminder = 'Use real MCP tool calls for actions. Never print serialized tool calls or CallDynamicTool markup as assistant text; printed markup does not execute a tool.';
       const overhead = Buffer.byteLength(JSON.stringify([rules, list, reminder, tools.definitions]));
-      const prepared = await cursorPrompt(request, APPEND_BUDGET - overhead, signal);
+      const wireBudget = APPEND_BUDGET - overhead;
+      const prepared = await cursorPrompt(request, wireBudget, signal, textLimits ?? textLimitsFor(request.model, overhead, wireBudget));
+      session.overhead = overhead;
+      session.promptBytes = Buffer.byteLength(prepared.prompt, 'utf8');
+      session.trimmed = prepared.trimmed;
+      onPrepared?.(session.promptBytes);
       const images = prepared.images.map(image => ({ data: image.source.data, mimeType: image.source.media_type }));
       if (images.length) logSafe('cursor-images-attached', { count: images.length });
       const text = [rules, list, prepared.prompt, reminder].filter(Boolean).join('\n\n');

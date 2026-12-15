@@ -236,6 +236,64 @@ test('replay keeps references and recent images in order without changing histor
   await expect(cursorPrompt({ model: 'kimi-k3', input: '界'.repeat(100) }, 250, signal)).rejects.toMatchObject({ code: 'context_length_exceeded' });
 });
 
+test('oversized text replays omit oldest bulky tool outputs while preserving messages and recent tool turns', async () => {
+  const input: ResponseInputItem[] = [
+    { role: 'user', content: 'original user request' },
+    { role: 'assistant', content: 'earlier assistant note' },
+    ...Array.from({ length: 16 }, (_, i) => ([
+      { type: 'custom_tool_call', call_id: `c${i}`, name: 'exec', input: `cmd-${i}:` + 'x'.repeat(800) },
+      { type: 'custom_tool_call_output', call_id: `c${i}`, output: [{ type: 'input_text', text: `out-${i}:` + 'y'.repeat(1200) }] },
+    ])).flat(),
+    { role: 'user', content: 'latest user request' },
+  ];
+  const before = JSON.stringify(input);
+  const fitted = await cursorPrompt({ model: 'kimi-k3', input }, 1024 * 1024, new AbortController().signal, { trigger: 28_000, target: 24_000 });
+  expect(fitted.trimmed).toBe(true);
+  expect(Buffer.byteLength(fitted.prompt, 'utf8')).toBeLessThanOrEqual(24_000);
+  expect(fitted.prompt).toContain('original user request');
+  expect(fitted.prompt).toContain('earlier assistant note');
+  expect(fitted.prompt).toContain('latest user request');
+  expect(fitted.prompt).toContain('out-15:');
+  expect(fitted.prompt).not.toContain('out-0:');
+  expect(fitted.prompt).toContain('[tool output omitted for Cursor context]');
+  expect(JSON.stringify(input)).toBe(before);
+});
+
+test('a trimmed replay reports >=92% window usage so Codex compacts and an overflowing fresh run retries trimmed', () => fixture(async f => {
+  const bulky: ResponseInputItem[] = [
+    { role: 'user', content: 'keep this task' },
+    ...Array.from({ length: 15 }, (_, i) => ({
+      type: 'custom_tool_call_output',
+      call_id: `big-${i}`,
+      output: `chunk-${i}:` + 'z'.repeat(42_000),
+    })),
+    { role: 'user', content: 'finish up' },
+  ];
+  const out = await f.backend.run({ ...request(''), input: bulky });
+  expect(out.text).toBe('hello');
+  expect(out.usage?.inputTokens).toBeGreaterThanOrEqual(184_000);
+  const sends = find(f, 'send');
+  expect(sends).toHaveLength(1);
+  expect(sends[0]?.text).toContain('[tool output omitted for Cursor context]');
+  expect(sends[0]?.text).toContain('keep this task');
+  expect(sends[0]?.text).toContain('finish up');
+
+  // Even below the proactive byte trigger, a fresh Cursor summary with trimmable tool history retries once trimmed.
+  const dense: ResponseInputItem[] = [
+    { role: 'user', content: 'first user' },
+    { type: 'custom_tool_call_output', call_id: 'old-1', output: 'SUMMARY_TRIGGER ' + 'a'.repeat(4000) },
+    { role: 'user', content: 'after tool' },
+  ];
+  let attempt = 0;
+  f.state.sendError = () => (++attempt === 1 ? new Error('prompt is too long for this model') : undefined);
+  const recovered = await f.backend.run({ ...request(''), input: dense });
+  expect(recovered.text).toBe('hello');
+  expect(recovered.usage?.inputTokens).toBeGreaterThanOrEqual(184_000);
+  expect(f.count('attempt')).toBe(3);
+  expect(find(f, 'send')).toHaveLength(2);
+  expect(find(f, 'send')[1]?.text).toContain('[tool output omitted for Cursor context]');
+}));
+
 test('several tool steps in one run each become one Codex turn', () => fixture(async f => {
   const first = request('TWO_STEPS');
   const one = await f.backend.run(first);
