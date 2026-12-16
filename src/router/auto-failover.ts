@@ -1,6 +1,7 @@
 // Bounded account retries before output: auto routes may change accounts, explicit slugs never do.
 import { AccountAuthenticationError, accountAuthRequired, BackendError } from '../backends/contract';
 import { ClaudeUsageLimitError } from '../backends/claude-limits';
+import { CursorError } from '../backends/cursor';
 import { isLocalModel } from '../backends/registry';
 import { logSafe } from '../log';
 import { abortable } from '../transport';
@@ -51,25 +52,16 @@ export class AutoFailover {
     for (;;) {
       signal?.throwIfAborted();
       const overflow = Date.now() - started >= this.overflowAfterMs;
-      const selected = this.routing.router.resolve(auto, conversation, overflow, false, eligible);
+      const selected = this.routing.router.resolve(auto, conversation, overflow, eligible);
       const picked = (r: typeof selected) => r.scores.find(s => s.slug === r.slug && s.usable);
       if (picked(selected)?.tier === 'work') {
         if (waitingForUsage) logSafe('smart-route-usage-recovered', { auto });
         if (overflow && selected.scores.some(s => s.paid && s.usable)) logSafe('smart-route-overflow', { auto, slug: selected.slug, waited_ms: Date.now() - started });
-        return { ...selected, overflow, lenient: false };
-      }
-      // Work telemetry still stale: dispatch on its last observed usage (overage on work is fine)
-      // before falling back to personal. A provider refusal still fails over.
-      if (overflow) {
-        const assumed = this.routing.router.resolve(auto, conversation, overflow, true, eligible);
-        if (picked(assumed)?.tier === 'work') {
-          logSafe('smart-route-stale-dispatch', { auto, slug: assumed.slug, waited_ms: Date.now() - started, reasons: selected.scores.map(s => `${s.slug}:${s.reason}`).join(' ') });
-          return { ...assumed, overflow, lenient: true };
-        }
+        return { ...selected, overflow };
       }
       if (picked(selected)) {
         logSafe(picked(selected)?.tier === 'pooled' ? 'smart-route-pooled-fallback' : 'smart-route-personal-fallback', { auto, slug: selected.slug, reasons: selected.scores.map(s => `${s.slug}:${s.reason}`).join(' ') });
-        return { ...selected, overflow, lenient: false };
+        return { ...selected, overflow };
       }
       if (!refreshed && this.routing.refreshUsage) {
         logSafe('smart-route-refresh', { auto });
@@ -88,10 +80,10 @@ export class AutoFailover {
         continue;
       }
       // Nothing to wait for (logins broken, budgets spent): overflow now rather than fail.
-      const paid = overflow ? undefined : this.routing.router.resolve(auto, conversation, true, false, eligible);
+      const paid = overflow ? undefined : this.routing.router.resolve(auto, conversation, true, eligible);
       if (paid?.scores.some(s => s.usable)) {
         logSafe('smart-route-overflow', { auto, slug: paid.slug, waited_ms: Date.now() - started });
-        return { ...paid, overflow: true, lenient: false };
+        return { ...paid, overflow: true };
       }
       for (const score of selected.scores) logSafe('smart-route-blocked', { auto, account: score.usage, reason: score.reason, reservations: pressure });
       throw new BackendError(`No eligible account is available for this model. ${selected.scores.map(s => `${s.slug}: ${s.reason}`).join('; ')}.`);
@@ -113,10 +105,10 @@ export class AutoFailover {
     try {
       await abortable(previous, signal);
       for (;;) {
-        const { overflow, lenient } = await this.select(context.auto, context.conversation, signal, context.eligible);
+        const { overflow } = await this.select(context.auto, context.conversation, signal, context.eligible);
         signal?.throwIfAborted();
         // Other auto routes can share this account: recheck and reserve without yielding.
-        const selected = this.routing.router.resolve(context.auto, context.conversation, overflow, lenient, context.eligible);
+        const selected = this.routing.router.resolve(context.auto, context.conversation, overflow, context.eligible);
         const score = selected.scores.find(s => s.slug === selected.slug && s.usable);
         if (score) return { slug: selected.slug, finish: this.routing.router.reserve(selected.slug, score.paid) };
       }
@@ -180,7 +172,7 @@ export class AutoFailover {
         return result;
       } catch (error) {
         const authFailure = isAccountAuthFailure(error);
-        const quotaFailure = error instanceof ClaudeUsageLimitError || error instanceof UpstreamStatusError && quotaFields(error.fields);
+        const quotaFailure = error instanceof ClaudeUsageLimitError || error instanceof CursorError && error.usageLimit || error instanceof UpstreamStatusError && quotaFields(error.fields);
         if ((!authFailure && !quotaFailure) || signal?.aborted || error instanceof RedispatchError) throw error;
         const failed = this.routing.router.config.routes[context.auto]!.find(c => c.slug === body.model);
         if (!failed) throw error;
@@ -190,7 +182,7 @@ export class AutoFailover {
           : error instanceof UpstreamStatusError && typeof error.fields.resets_at === 'number' ? error.fields.resets_at : undefined);
         // Quarantine the refused account even after output, but never replay delivered output.
         if (exposed()) throw error;
-        const { slug, scores } = this.routing.router.resolve(context.auto, context.conversation, false, false, context.eligible);
+        const { slug, scores } = this.routing.router.resolve(context.auto, context.conversation, false, context.eligible);
         if (!scores.some(s => s.slug === slug && s.usable)) {
           if (this.routing.refreshUsage && this.routing.router.reservationBlocked(context.auto, context.eligible)) continue;
           throw error;

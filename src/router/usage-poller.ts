@@ -7,7 +7,7 @@ import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isRecord } from '../json';
 import { logSafe } from '../log';
-import { nativeAccountRequest } from './account-upstream';
+import { type AccountOptions, nativeAccountRequest } from './account-upstream';
 import { AccountAuthenticationError, accountAuthRequired, UsageLookupError } from '../backends/contract';
 import type { UsageSnapshot, UsageWindow } from './smart-route';
 
@@ -250,7 +250,7 @@ export class UsagePoller {
       try {
         let snap: UsageSnapshot | undefined;
         if (source.kind === 'unmetered') snap = unmeteredSnapshot(now);
-        else if (source.kind === 'codex') snap = codexSnapshot(await nativeAccountRequest({ home: source.home, binary: source.binary, prefix: id }, 'account/rateLimits/read', {}), now);
+        else if (source.kind === 'codex') snap = codexSnapshot(await codexRateLimits({ home: source.home, binary: source.binary, prefix: id }), now);
         else {
           if (this.options.readClaudeUsage) snap = claudeOauthSnapshot(await this.options.readClaudeUsage(source.configDir), now);
           else {
@@ -292,4 +292,14 @@ export function loadUsageSources(raw: unknown): Record<string, UsageSource> {
     else if (s.kind === 'unmetered') out[id] = { kind: 'unmetered' };
   }
   return out;
+}
+
+/** An expired access token fails the read before native Codex gets to rotate it (Dec 16: Whop's seat read
+ * "unavailable" for 2h20m and auto Astra left it). Refresh the login once, then read again. */
+async function codexRateLimits(options: AccountOptions): Promise<unknown> {
+  try { return await nativeAccountRequest(options, 'account/rateLimits/read', {}); }
+  catch {
+    await nativeAccountRequest(options, 'account/read', { refreshToken: true });
+    return nativeAccountRequest(options, 'account/rateLimits/read', {});
+  }
 }
