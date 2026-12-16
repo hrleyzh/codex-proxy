@@ -568,27 +568,20 @@ for (const transport of ['http', 'sse', 'ws'] as const) test(`${transport}: a th
   } finally { await f.close(); }
 });
 
-test('Stop cancels a stale-usage queue without dispatching or treating it as paid allowance', async () => {
+test('stale work usage dispatches on work at once; real exhaustion stays terminal', async () => {
   const f = await setup();
-  const controller = new AbortController();
   try {
-    for (const snapshot of Object.values(f.poller.snapshots())) {
-      snapshot!.updatedAt -= 600; snapshot!.overage = true;
-    }
-    f.routing.router.config.routes[AUTO]!.forEach(c => { c.creditWeight = 1; });
+    for (const snapshot of Object.values(f.poller.snapshots())) snapshot!.updatedAt -= 600;
     f.routing.refreshUsage = async () => {};
-    const failover = new AutoFailover(f.routing, 150_000, 60_000); // an explicit hold window, to exercise Stop
-    const pending = failover.select(AUTO, undefined, controller.signal);
-    setTimeout(() => controller.abort(new Error('stop waiting for usage')), 10);
-    await expect(pending).rejects.toThrow('stop waiting for usage');
-    expect(f.providers.map(p => p.messages().length)).toEqual([0, 0]);
-    expect(f.routing.router.resolve(AUTO).scores.some(s => s.paid)).toBe(false);
-    // Real exhaustion remains terminal, as does a missing refresh mechanism.
+    const failover = new AutoFailover(f.routing, 150_000, 60_000);
+    const picked = await failover.select(AUTO);
+    expect(picked.scores.find(s => s.slug === picked.slug)?.tier).toBe('work');
+    expect(picked.scores.some(s => s.paid)).toBe(false);
     for (const snapshot of Object.values(f.poller.snapshots())) {
       snapshot!.updatedAt = Date.now() / 1000; snapshot!.windows[0]!.used = 1; snapshot!.overage = false;
     }
     await expect(failover.select(AUTO)).rejects.toThrow('No eligible account');
-  } finally { controller.abort(); await f.close(); }
+  } finally { await f.close(); }
 });
 
 test('usage polling respects per-account backoff and Retry-After across concurrent chats, then recovers', async () => {

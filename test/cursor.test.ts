@@ -233,3 +233,14 @@ test('a Codex tool aimed at a server named after its prefix is recognised, anyth
  expect(misaddressedCodexTool(call('custom-user-tools','exec_command'),byKey)).toBe(false);
  expect(misaddressedCodexTool({type:'shell',args:{providerIdentifier:'codex',toolName:'exec_command'}},byKey)).toBe(false);
 });
+
+test('a Cursor spend refusal is a usage limit, so auto routes quarantine the seat', () => {
+  const refused = { status: 'error', error: { code: 'RATE_LIMITED_CHANGEABLE', message: "You've reached your monthly usage limit Increase your team's monthly per-user limit to continue using Cursor." } };
+  let thrown: unknown;
+  try { finishedRun(refused, { id: 'gpt-6.3-astra', params: [] }); } catch (error) { thrown = error; }
+  expect(thrown).toBeInstanceOf(CursorError);
+  expect((thrown as CursorError).usageLimit).toBe(true);
+  expect((thrown as CursorError).retryable).toBe(false);
+  try { finishedRun({ status: 'error', error: { code: 'INTERNAL', message: 'boom' } }, { id: 'x', params: [] }); } catch (error) { thrown = error; }
+  expect((thrown as CursorError).usageLimit).toBe(false);
+});

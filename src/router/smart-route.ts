@@ -289,13 +289,14 @@ export class SmartRouter {
   }
 
   /** Concrete slug for this request, and whether the conversation just moved to another account.
-   * `lenient`: usage telemetry has been unavailable past the admission wait, so the last observed
-   * numbers stand in for fresh ones. Provider refusals and hard blocks still apply. */
-  resolve(model: string, conversation?: string, overflow = false, lenient = false, eligible?: Eligibility): { slug: string; switched: boolean; scores: Score[] } {
+   * Work accounts go first on their last observed usage: stale telemetry is not a reason to leave
+   * them (Harley, Dec 16: "try work codex, then work cursor, then personal, then error"). Provider
+   * refusals, login failures and hard blocks still move on. Fallbacks need fresh usage. */
+  resolve(model: string, conversation?: string, overflow = false, eligible?: Eligibility): { slug: string; switched: boolean; scores: Score[] } {
     let { candidates, excluded } = this.eligibleCandidates(model, eligible);
     const now = this.clock();
     // Personal fallback always needs fresh usage: padding is meaningless on stale numbers.
-    const snaps = lenient ? assumeCurrent(this.budgetedSnapshots(), now, new Set(this.config.routes[model]!.filter(c => c.tier === 'work').map(c => c.usage))) : this.budgetedSnapshots();
+    const snaps = assumeCurrent(this.budgetedSnapshots(), now, new Set(this.config.routes[model]!.filter(c => c.tier === 'work').map(c => c.usage)));
     const key = conversation ? `${model}\u0000${conversation}` : undefined;
     const held = key ? this.sticky.get(key) : undefined;
     let best = rank(candidates, snaps, now, this.config.policy, overflow);

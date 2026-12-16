@@ -222,7 +222,7 @@ export function startRouter(options: RouterOptions) {
     // stream. Waiting here hid progress and prevented Stop while other chats held the allowance.
     signal.throwIfAborted();
     const eligible = eligibleFor(raw);
-    const { slug, switched, scores } = smart.resolve(raw.model, conversation, false, false, eligible);
+    const { slug, switched, scores } = smart.resolve(raw.model, conversation, false, eligible);
     if (raw.generate !== false) logSafe('smart-route', { auto: raw.model, slug, switched, scores: scores.map(s => `${s.slug}:${s.usable ? s.score.toFixed(2) : 'x'}:${s.reason}`).join(' ') });
     // Only worth a line when a native account was on the route but unusable (all-local routes always drop them).
     if (raw.generate !== false && eligible?.optional && isLocalModel(slug) && !servesHostedTools(slug, hostedToolTypes(raw)) && scores.some(s => !isLocalModel(s.slug))) logSafe('smart-route-hosted-dropped', { auto: raw.model, slug, tools: hostedToolTypes(raw).join(' ') });

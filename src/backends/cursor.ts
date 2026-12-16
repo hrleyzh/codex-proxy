@@ -62,7 +62,9 @@ export type CursorOptions = {
   sdk?: () => Promise<CursorSdk>;
 };
 export class CursorError extends BackendError {
-  constructor(message: string, retryable = false) { super(message, { retryable }); this.name = 'CursorError'; }
+  /** Cursor refused for spend: the seat's monthly per-user or team limit, not this request. */
+  readonly usageLimit: boolean;
+  constructor(message: string, retryable = false, usageLimit = false) { super(message, { retryable }); this.name = 'CursorError'; this.usageLimit = usageLimit; }
 }
 
 function assertCursorControls(request: ResponsesBody): void {
@@ -474,7 +476,8 @@ export function finishedRun(result: unknown, selection: JsonRecord): JsonRecord 
     const cancelled = run.status === 'cancelled';
     const transient = !cancelled && (!reason || TRANSIENT_RUN_ERROR.test(reason));
     logSafe('cursor-unfinished', { status: String(run.status ?? 'missing').slice(0, 20), code: typeof error.code === 'string' ? error.code.slice(0, 40) : null, reason_bytes: reason?.length ?? 0, transient });
-    throw new CursorError(`Cursor did not finish successfully (run status ${String(run.status ?? 'missing')}${reason ? `: ${reason}` : ' with no reason from Cursor'})`, transient);
+    const usageLimit = !transient && typeof error.code === 'string' && error.code.startsWith('RATE_LIMITED');
+    throw new CursorError(`Cursor did not finish successfully (run status ${String(run.status ?? 'missing')}${reason ? `: ${reason}` : ' with no reason from Cursor'})`, transient, usageLimit);
   }
   const params = (value: unknown) => JSON.stringify((Array.isArray(value) ? [...value] : []).sort((a, b) => String(isRecord(a) ? a.id : '').localeCompare(String(isRecord(b) ? b.id : ''))));
   if (!isRecord(run.model) || run.model.id !== selection.id || params(run.model.params) !== params(selection.params)) throw new CursorError('Cursor reported a different model or reasoning setting; request refused');

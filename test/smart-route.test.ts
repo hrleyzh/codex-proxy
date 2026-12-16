@@ -228,10 +228,10 @@ test('a request that needs hosted tools never routes to a candidate that cannot 
   const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { 'auto-gpt-6.2-sol': gpt } }, () => snaps, () => now);
   const native = (c: Candidate) => c.slug.includes('cursor') ? 'cannot run OpenAI-hosted tools (web_search)' : undefined;
   expect(router.resolve('auto-gpt-6.2-sol').slug).toBe('whop-cursor-gpt-6.2-sol');
-  const hosted = router.resolve('auto-gpt-6.2-sol', undefined, false, false, native);
+  const hosted = router.resolve('auto-gpt-6.2-sol', undefined, false, native);
   expect(hosted.slug).toBe('whop-gpt-6.2-sol');
   expect(hosted.scores.map(s => [s.slug, s.usable, s.reason])).toEqual([['whop-gpt-6.2-sol', false, 'busy'], ['whop-cursor-gpt-6.2-sol', false, 'cannot run OpenAI-hosted tools (web_search)']]);
-  expect(() => router.resolve('auto-gpt-6.2-sol', undefined, false, false, () => 'no')).toThrow('No account on auto-gpt-6.2-sol can serve this request');
+  expect(() => router.resolve('auto-gpt-6.2-sol', undefined, false, () => 'no')).toThrow('No account on auto-gpt-6.2-sol can serve this request');
 });
 
 test('an optional hosted-tool preference falls back to the whole route instead of failing', () => {
@@ -239,11 +239,11 @@ test('an optional hosted-tool preference falls back to the whole route instead o
   const snaps: Record<string, UsageSnapshot> = { whop: week(0.5, 3.5, { blocked: 'busy', blockedUntil: now + 60 }), cursor: unmeteredSnapshot(now) };
   const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { 'auto-gpt-6.2-sol': gpt } }, () => snaps, () => now);
   const prefer: Eligibility = Object.assign((c: Candidate) => c.slug.includes('cursor') ? 'cannot run OpenAI-hosted tools (web_search)' : undefined, { optional: true });
-  expect(router.resolve('auto-gpt-6.2-sol', undefined, false, false, prefer).slug).toBe('whop-cursor-gpt-6.2-sol');
+  expect(router.resolve('auto-gpt-6.2-sol', undefined, false, prefer).slug).toBe('whop-cursor-gpt-6.2-sol');
   snaps.whop = week(0.5, 3.5);
-  expect(router.resolve('auto-gpt-6.2-sol', undefined, false, false, prefer).slug).toBe('whop-gpt-6.2-sol');
+  expect(router.resolve('auto-gpt-6.2-sol', undefined, false, prefer).slug).toBe('whop-gpt-6.2-sol');
   const none: Eligibility = Object.assign(() => 'no', { optional: true });
-  expect(router.resolve('auto-gpt-6.2-sol', undefined, false, false, none).slug).toBe('whop-gpt-6.2-sol');
+  expect(router.resolve('auto-gpt-6.2-sol', undefined, false, none).slug).toBe('whop-gpt-6.2-sol');
 });
 
 test('the same model through a prepaid pool serves before any work overage, and after personal', () => {
@@ -274,3 +274,14 @@ function writeRoutes(routes: Record<string, Candidate[]>): string {
   writeFileSync(join(dir, 'smart-routes.json'), JSON.stringify({ routes }));
   return dir;
 }
+
+test('stale work usage still goes to work first; the pooled seat is only a fallback', () => {
+  const gpt: Candidate[] = [{ slug: 'whop-gpt-6.3-astra', usage: 'whop', tier: 'work' }, { slug: 'whop-cursor-gpt-6.3-astra', usage: 'cursor', tier: 'pooled' }];
+  const snaps: Record<string, UsageSnapshot> = { whop: week(0.26, 6, { updatedAt: now - 9000 }), cursor: unmeteredSnapshot(now) };
+  const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { 'auto-gpt-6.3-astra': gpt } }, () => snaps, () => now);
+  expect(router.resolve('auto-gpt-6.3-astra').slug).toBe('whop-gpt-6.3-astra');
+  router.quotaFailed('whop');
+  expect(router.resolve('auto-gpt-6.3-astra').slug).toBe('whop-cursor-gpt-6.3-astra');
+  router.quotaFailed('cursor');
+  expect(router.resolve('auto-gpt-6.3-astra').scores.some(s => s.usable)).toBe(false);
+});
