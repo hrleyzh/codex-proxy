@@ -270,8 +270,7 @@ const REFUSAL_TTL_MS = 60 * 60_000;
 const MAX_REMEMBERED_REFUSALS = 1_000;
 
 /** OpenAI's content checks rejected the restatement itself, not the account, network or request shape. */
-const isRestorationRefusal = (error: unknown): error is UpstreamStatusError =>
-  isSafetyRefusal(error) || (error instanceof UpstreamStatusError && error.fields.code === 'invalid_prompt' && /flagged|usage polic/i.test(error.message));
+const isRestorationRefusal = (error: unknown): error is UpstreamStatusError => isSafetyRefusal(error);
 
 /** A message travelling up the tree (a helper's update or report to an ancestor); a task going down stays fail-closed. */
 const isReportToAncestor = (item: ResponseInputItem): boolean =>

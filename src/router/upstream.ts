@@ -94,7 +94,8 @@ const REQUEST_FAULT_CODES = new Set(['context_length_exceeded', 'invalid_prompt'
 export function isSafetyRefusal(error: unknown): boolean {
   if (!(error instanceof UpstreamStatusError)) return false;
   const code = String(error.fields.code ?? '');
-  return code === 'cyber_policy' || /safety system|unintended activity/i.test(error.message);
+  return code === 'cyber_policy' || /safety system|unintended activity/i.test(error.message)
+    || (code === 'invalid_prompt' && /flagged|usage polic/i.test(error.message));
 }
 
 /** An error inside a successful HTTP stream still owns its native classification. */

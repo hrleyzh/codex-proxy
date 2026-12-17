@@ -497,6 +497,12 @@ describe('gpt models × upstream failure modes', () => {
       expect(blocked.status).toBe(200);
       expect(JSON.stringify(await blocked.json())).toContain('"type":"compaction"');
 
+      // Regression (December 17): the usage-policy wording of the same block wedged a 10-hour chat.
+      events = failed({ code: 'invalid_prompt', message: 'Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt.' });
+      const flagged = await post(app, compaction);
+      expect(flagged.status).toBe(200);
+      expect(JSON.stringify(await flagged.json())).toContain('"type":"compaction"');
+
       events = failed({ code: 'context_length_exceeded', message: 'too long' });
       expect(await socketTurn(app, compaction)).toMatchObject({ type: 'error', status: 400, error: { code: 'context_length_exceeded' } });
 
