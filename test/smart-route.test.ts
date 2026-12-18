@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_POLICY, loadSmartConfig, rank, scoreCandidate, SmartRouter, type Candidate, type Eligibility, type UsageSnapshot } from '../src/router/smart-route';
-import { claudeOauthSnapshot, claudeRouterSnapshot, codexSnapshot, loadUsageSources, mergeUsageSnapshots, unmeteredSnapshot } from '../src/router/usage-poller';
+import { claudeOauthSnapshot, claudeRouterSnapshot, codexSnapshot, resetCreditToUse, loadUsageSources, mergeUsageSnapshots, unmeteredSnapshot } from '../src/router/usage-poller';
 
 const now = 1_800_000_000;
 const DAY = 86_400;
@@ -284,4 +284,20 @@ test('stale work usage still goes to work first; the pooled seat is only a fallb
   expect(router.resolve('auto-gpt-6.3-astra').slug).toBe('whop-cursor-gpt-6.3-astra');
   router.quotaFailed('cursor');
   expect(router.resolve('auto-gpt-6.3-astra').scores.some(s => s.usable)).toBe(false);
+});
+
+test('reset credits are spent only when an exhausted window has a long wait or the credit expires first', () => {
+  const now = 1_000_000, HOUR = 3600;
+  const read = (used: number, resetsIn: number, credits: unknown[], extra: Record<string, unknown> = {}) => ({
+    rateLimits: { primary: { usedPercent: used, windowDurationMins: 10080, resetsAt: now + resetsIn }, secondary: null, ...extra },
+    rateLimitResetCredits: { availableCount: credits.length, credits },
+  });
+  const credit = (id: string, expiresIn: number, status = 'available') => ({ id, resetType: 'codexRateLimits', status, expiresAt: now + expiresIn });
+  expect(resetCreditToUse(read(100, 4 * 24 * HOUR, [credit('late', 30 * 24 * HOUR), credit('soon', 8 * 24 * HOUR)]), now)).toBe('soon');
+  expect(resetCreditToUse(read(99, 4 * 24 * HOUR, [credit('a', 30 * 24 * HOUR)]), now)).toBeUndefined();
+  expect(resetCreditToUse(read(100, 2 * HOUR, [credit('a', 30 * 24 * HOUR)]), now)).toBeUndefined();
+  expect(resetCreditToUse(read(100, 2 * HOUR, [credit('a', HOUR)]), now)).toBe('a');
+  expect(resetCreditToUse(read(100, 4 * 24 * HOUR, [credit('a', 30 * 24 * HOUR, 'redeemed')]), now)).toBeUndefined();
+  expect(resetCreditToUse(read(100, 4 * 24 * HOUR, [credit('a', -HOUR)]), now)).toBeUndefined();
+  expect(resetCreditToUse(read(100, 4 * 24 * HOUR, [credit('a', 30 * 24 * HOUR)], { spendControlReached: true }), now)).toBeUndefined();
 });

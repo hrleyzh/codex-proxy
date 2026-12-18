@@ -71,6 +71,29 @@ export function codexSnapshot(result: unknown, now: number): UsageSnapshot | und
   return snap;
 }
 
+/** Free full-reset credits are worth the most when an included window is exhausted with a long wait
+ * left. Pick the credit that expires first when the account is blocked by usage (not a spend cap) and
+ * the window resets more than `minWaitSeconds` away, or the credit would expire before it resets. */
+export function resetCreditToUse(result: unknown, now: number, minWaitSeconds = 12 * 3600): string | undefined {
+  if (!isRecord(result) || !isRecord(result.rateLimits) || !isRecord(result.rateLimitResetCredits)) return undefined;
+  const limits = result.rateLimits;
+  if (limits.spendControlReached === true) return undefined;
+  const exhausted = (['primary', 'secondary'] as const).map(n => limits[n])
+    .filter((w): w is Record<string, unknown> => isRecord(w) && (num(w.usedPercent) ?? 0) >= 100);
+  if (!exhausted.length && typeof limits.rateLimitReachedType !== 'string') return undefined;
+  const resetsAt = Math.max(0, ...exhausted.map(w => epoch(w.resetsAt) ?? 0)) || null;
+  const credits = Array.isArray(result.rateLimitResetCredits.credits) ? result.rateLimitResetCredits.credits : [];
+  const usable = credits.filter(isRecord)
+    .filter(c => typeof c.id === 'string' && c.status === 'available' && (c.resetType === undefined || c.resetType === 'codexRateLimits'))
+    .map(c => ({ id: c.id as string, expiresAt: epoch(c.expiresAt) ?? Infinity }))
+    .filter(c => c.expiresAt > now)
+    .sort((a, b) => a.expiresAt - b.expiresAt);
+  const credit = usable[0];
+  if (!credit) return undefined;
+  const wait = resetsAt === null ? Infinity : resetsAt - now;
+  return wait > minWaitSeconds || resetsAt !== null && credit.expiresAt < resetsAt ? credit.id : undefined;
+}
+
 /** Claude OAuth `/api/oauth/usage` body → snapshot (utilization is a percentage). */
 export function claudeOauthSnapshot(body: unknown, now: number): UsageSnapshot | undefined {
   if (!isRecord(body)) return undefined;
@@ -250,7 +273,22 @@ export class UsagePoller {
       try {
         let snap: UsageSnapshot | undefined;
         if (source.kind === 'unmetered') snap = unmeteredSnapshot(now);
-        else if (source.kind === 'codex') snap = codexSnapshot(await codexRateLimits({ home: source.home, binary: source.binary, prefix: id }), now);
+        else if (source.kind === 'codex') {
+          const options = { home: source.home, binary: source.binary, prefix: id };
+          let result = await codexRateLimits(options);
+          const creditId = resetCreditToUse(result, now);
+          if (creditId) {
+            try {
+              // The credit id is the idempotency key, so a retried poll can never spend a second credit.
+              const consumed = await nativeAccountRequest(options, 'account/rateLimitResetCredit/consume', { creditId, idempotencyKey: creditId });
+              const outcome = isRecord(consumed) && typeof consumed.outcome === 'string' ? consumed.outcome : 'unknown';
+              logSafe('reset-credit-used', { account: id, outcome });
+              appendFileSync(join(this.stateDir, 'reset-credits.jsonl'), JSON.stringify({ at: now, account: id, outcome }) + '\n');
+              result = await codexRateLimits(options);
+            } catch { logSafe('reset-credit-failed', { account: id }); }
+          }
+          snap = codexSnapshot(result, now);
+        }
         else {
           if (this.options.readClaudeUsage) snap = claudeOauthSnapshot(await this.options.readClaudeUsage(source.configDir), now);
           else {
