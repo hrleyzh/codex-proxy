@@ -150,9 +150,11 @@ export function sanitizeCursorInput(input: unknown, mapImage?: (part: JsonRecord
   return { input: items ?? input, ...stats };
 }
 
-// Cursor caps a single append at 50 MiB. Leave room for SDK framing and tool schemas.
+// Cursor's server reads at most 50,000,000 bytes per message, and the run it builds from one
+// append is larger than the append itself: a 31.5 MB base64 replay (29 attachments + 20 tool
+// screenshots) was refused with "larger than configured readMaxBytes" while 21.7 MB passed.
 // Count base64 as sent, not decoded pixels or a token estimate.
-const APPEND_BUDGET = 32 * 1024 * 1024;
+const APPEND_BUDGET = 20 * 1024 * 1024;
 // Small encoded images can still exhaust the model's visual context. This is a
 // replay policy for tool history, not a provider limit or a cap on user uploads.
 const REPLAY_TOOL_IMAGES = 24;
@@ -171,7 +173,8 @@ const TRIMMABLE_CALLS = new Set(['function_call', 'custom_tool_call']);
 const OMITTED_TOOL_OUTPUT = '[tool output omitted for Cursor context]';
 const OMITTED_TOOL_INPUT = '[tool input omitted for Cursor context]';
 const OMITTED_TOOL_ARGS = '{"omitted":"tool arguments omitted for Cursor context"}';
-const cursorOverflow = (reason: string) => CONTEXT_OVERFLOW_TEXT.test(reason) || /append data exceeds maximum size of \d+ bytes/i.test(reason);
+const WIRE_REFUSAL = /append data exceeds maximum size of \d+ bytes|larger than configured readMaxBytes/i;
+const cursorOverflow = (reason: string) => CONTEXT_OVERFLOW_TEXT.test(reason) || WIRE_REFUSAL.test(reason);
 
 type TextLimits = { trigger: number; target: number };
 
@@ -658,18 +661,22 @@ class CursorRuntime {
     try {
       const isOverflow = (error: unknown) => error instanceof BackendError && error.code === 'context_length_exceeded';
       const runFresh = async (): Promise<{ active: RunSession; step: Awaited<ReturnType<NativeRun['next']>> }> => {
-        let sentBytes = 0;
+        let sentBytes = 0, sentWire = 0;
         try {
-          const active = await this.startRun(request, selection, signature, combined, sink, undefined, bytes => { sentBytes = bytes; });
+          const active = await this.startRun(request, selection, signature, combined, sink, undefined, (bytes, wire) => { sentBytes = bytes; sentWire = wire; });
           session = active;
           if (!setupMs) setupMs = performance.now() - started;
           return { active, step: await active.run.next(combined) };
         } catch (error) {
-          if (!isOverflow(error) || sink?.started || signal?.aborted || !hasTrimmableToolHistory(request.input) || sentBytes <= MIN_TRIM_BYTES) throw error;
+          // An oversized replay is retried once, smaller: older tool text is trimmed and, through the
+          // halved wire budget, images are previewed or (tool screenshots only) omitted.
+          const imageHeavy = sentWire - sentBytes > MIN_TRIM_BYTES;
+          if (!isOverflow(error) || sink?.started || signal?.aborted || (!imageHeavy && (!hasTrimmableToolHistory(request.input) || sentBytes <= MIN_TRIM_BYTES))) throw error;
           const target = Math.max(1, Math.floor(sentBytes * 0.6));
-          logSafe('cursor-overflow-trim', { before: sentBytes, target });
+          const wire = Math.max(1, Math.floor(sentWire * 0.5));
+          logSafe('cursor-overflow-trim', { before: sentBytes, target, wire_before: sentWire, wire });
           if (session) { await this.endRun(session, 'Cursor run exceeded context; trimming tool history'); session = undefined; }
-          const active = await this.startRun(request, selection, signature, combined, sink, { trigger: target, target });
+          const active = await this.startRun(request, selection, signature, combined, sink, { trigger: target, target }, undefined, wire);
           session = active;
           return { active, step: await active.run.next(combined) };
         }
@@ -762,7 +769,7 @@ class CursorRuntime {
     return { session, results };
   }
 
-  private async startRun(request: ResponsesRequest, selection: JsonRecord, signature: string, signal: AbortSignal, sink: OutputSink | undefined, textLimits?: TextLimits, onPrepared?: (promptBytes: number) => void): Promise<RunSession> {
+  private async startRun(request: ResponsesRequest, selection: JsonRecord, signature: string, signal: AbortSignal, sink: OutputSink | undefined, textLimits?: TextLimits, onPrepared?: (promptBytes: number, wireBytes: number) => void, wireLimit = APPEND_BUDGET): Promise<RunSession> {
     await this.reclaimHeld();
     const key = readCursorKey(this.options);
     const sdk = await this.sdk();
@@ -795,12 +802,14 @@ class CursorRuntime {
       const list = nativeToolList(tools.definitions);
       const reminder = 'Use real MCP tool calls for actions. Never print serialized tool calls or CallDynamicTool markup as assistant text; printed markup does not execute a tool.';
       const overhead = Buffer.byteLength(JSON.stringify([rules, list, reminder, tools.definitions]));
-      const wireBudget = APPEND_BUDGET - overhead;
+      const wireBudget = Math.max(1, Math.min(APPEND_BUDGET, wireLimit) - overhead);
       const prepared = await cursorPrompt(request, wireBudget, signal, textLimits ?? textLimitsFor(request.model, overhead, wireBudget));
       session.overhead = overhead;
       session.promptBytes = Buffer.byteLength(prepared.prompt, 'utf8');
       session.trimmed = prepared.trimmed;
-      onPrepared?.(session.promptBytes);
+      const wireBytes = overhead + Buffer.byteLength(JSON.stringify(prepared.prompt)) + prepared.images.reduce((sum, image) => sum + image.source.data.length + 64, 0);
+      onPrepared?.(session.promptBytes, wireBytes);
+      if (prepared.images.length) logSafe('cursor-wire', { bytes: wireBytes, images: prepared.images.length });
       const images = prepared.images.map(image => ({ data: image.source.data, mimeType: image.source.media_type }));
       if (images.length) logSafe('cursor-images-attached', { count: images.length });
       const text = [rules, list, prepared.prompt, reminder].filter(Boolean).join('\n\n');

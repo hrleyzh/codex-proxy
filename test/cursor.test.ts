@@ -212,6 +212,8 @@ test('Cursor cancellation is terminal and provider context overflow uses the nat
  catch(error){expect(error).toBeInstanceOf(CursorError);expect((error as CursorError).retryable).toBe(false)}
  try{finishedRun({status:'error',error:{message:'prompt is too long for this model'}},selection);throw new Error('expected failure');}
  catch(error){expect((error as BackendError).code).toBe('context_length_exceeded');expect((error as BackendError).retryable).toBe(false)}
+ try{finishedRun({status:'error',error:{code:'resource_exhausted',message:'message size is larger than configured readMaxBytes 50000000'}},selection);throw new Error('expected failure');}
+ catch(error){expect((error as BackendError).code).toBe('context_length_exceeded')}
 });
 
 test('SDK failures: network is an outage, retryable and server errors get one attempt, auth, quota and refusals are terminal',()=>{
