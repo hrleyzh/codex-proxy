@@ -179,7 +179,8 @@ export class AutoFailover {
         context.attempted.add(failed.slug);
         if (authFailure) this.routing.authFailed(failed.usage);
         else this.routing.router.quotaFailed(failed.usage, error instanceof ClaudeUsageLimitError ? error.resetsAt
-          : error instanceof UpstreamStatusError && typeof error.fields.resets_at === 'number' ? error.fields.resets_at : undefined);
+          : error instanceof UpstreamStatusError && typeof error.fields.resets_at === 'number' ? error.fields.resets_at
+          : error instanceof CursorError ? error.resetsAt : undefined);
         // Quarantine the refused account even after output, but never replay delivered output.
         if (exposed()) throw error;
         const { slug, scores } = this.routing.router.resolve(context.auto, context.conversation, false, context.eligible);

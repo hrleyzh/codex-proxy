@@ -93,7 +93,7 @@ test('parses native Codex, Claude OAuth and router snapshots', () => {
 });
 
 test('open-ended Codex blocks clear on the next clean reading; free plans are blocked', () => {
-  const limits = { primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: now + 100 }, secondary: { usedPercent: 50, windowDurationMins: 10080, resetsAt: now + DAY }, credits: { hasCredits: true }, planType: 'team' };
+  const limits = { primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: now + 100 }, secondary: { usedPercent: 50, windowDurationMins: 10080, resetsAt: now + DAY }, credits: { hasCredits: false }, planType: 'team' };
   const blocked = codexSnapshot({ ordinaryUsageAllowed: false, rateLimits: limits }, now)!;
   expect(blocked.blocked).toBe('ordinary usage not allowed');
   const clean = codexSnapshot({ ordinaryUsageAllowed: true, rateLimits: limits }, now + 60)!;
@@ -101,6 +101,28 @@ test('open-ended Codex blocks clear on the next clean reading; free plans are bl
   const dated = { ...blocked, blocked: 'limit reached (primary)', blockedUntil: now + DAY };
   expect(mergeUsageSnapshots(dated, clean).blocked).toBe('limit reached (primary)');
   expect(codexSnapshot({ ordinaryUsageAllowed: true, rateLimits: { ...limits, planType: 'free' } }, now)!.blocked).toBe('free plan');
+});
+
+test('a Codex seat past its included usage with credits serves on paid credits, not blocked', () => {
+  // Live Whop shape, Dec 19: weekly 100%, ordinaryUsageAllowed false, credits on, individual limit 1% used.
+  const limits = { primary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: now + 5 * DAY }, secondary: null, credits: { hasCredits: true, unlimited: false, balance: null },
+    individualLimit: { unit: 'credit', limit: '500000', used: '5150.45', remainingPercent: 99, resetsAt: now + 12 * DAY }, spendControlReached: false, planType: 'self_serve_business_prolite', rateLimitReachedType: null };
+  const snap = codexSnapshot({ ordinaryUsageAllowed: false, rateLimits: limits }, now)!;
+  expect(snap.blocked).toBeUndefined();
+  expect(snap.creditAccess).toEqual({ allowed: true, observedAt: now });
+  expect(snap.credits).toMatchObject({ enabled: true, used: 5150.45, limit: 500000, currency: 'credit' });
+  const gpt: Candidate[] = [{ slug: 'whop-gpt-6.3-astra', usage: 'whop', tier: 'work', creditWeight: 1 }, { slug: 'whop-cursor-gpt-6.3-astra', usage: 'cursor', tier: 'pooled' }];
+  // The prepaid pool still goes first; once it refuses, the seat's credits serve instead of failing.
+  expect(rank(gpt, { whop: snap, cursor: unmeteredSnapshot(now) }, now).pick).toBe('whop-cursor-gpt-6.3-astra');
+  const r = rank(gpt, { whop: snap, cursor: { ...unmeteredSnapshot(now), blocked: 'provider usage limit reached', blockedUntil: now + DAY } }, now);
+  expect(r.pick).toBe('whop-gpt-6.3-astra');
+  expect(r.scores[0]).toMatchObject({ usable: true, paid: true, reason: 'paid credits' });
+  // No window at 100% yet the flag is set: an explicit exhausted window keeps included routing off it.
+  const flagged = codexSnapshot({ ordinaryUsageAllowed: false, rateLimits: { ...limits, primary: { ...limits.primary, usedPercent: 40 } } }, now)!;
+  expect(flagged.blocked).toBeUndefined();
+  expect(flagged.windows.some(w => w.used >= 1)).toBe(true);
+  expect(codexSnapshot({ ordinaryUsageAllowed: false, rateLimits: { ...limits, spendControlReached: true } }, now)!.blocked).toBe('spend limit reached');
+  expect(codexSnapshot({ ordinaryUsageAllowed: false, rateLimits: { ...limits, credits: { hasCredits: false } } }, now)!.blocked).toBe('ordinary usage not allowed');
 });
 
 test('config loads routes and policy overrides, rejects bad slugs', () => {
@@ -300,4 +322,11 @@ test('reset credits are spent only when an exhausted window has a long wait or t
   expect(resetCreditToUse(read(100, 4 * 24 * HOUR, [credit('a', 30 * 24 * HOUR, 'redeemed')]), now)).toBeUndefined();
   expect(resetCreditToUse(read(100, 4 * 24 * HOUR, [credit('a', -HOUR)]), now)).toBeUndefined();
   expect(resetCreditToUse(read(100, 4 * 24 * HOUR, [credit('a', 30 * 24 * HOUR)], { spendControlReached: true }), now)).toBeUndefined();
+});
+
+test('a Cursor monthly cap refusal holds until the next UTC month, other spend refusals for a minute', async () => {
+  const { CursorError } = await import('../src/backends/cursor');
+  const dec19 = Date.UTC(2026, 11, 19, 21);
+  expect(new CursorError("Cursor did not finish successfully (run status error: You've reached your monthly usage limit Increase your team's monthly per-user limit to continue using Cursor.)", false, true, dec19).resetsAt).toBe(Date.UTC(2027, 0, 1) / 1000);
+  expect(new CursorError('Cursor did not finish successfully (run status error: slow down)', false, true, dec19).resetsAt).toBeUndefined();
 });

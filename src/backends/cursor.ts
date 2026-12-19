@@ -64,7 +64,12 @@ export type CursorOptions = {
 export class CursorError extends BackendError {
   /** Cursor refused for spend: the seat's monthly per-user or team limit, not this request. */
   readonly usageLimit: boolean;
-  constructor(message: string, retryable = false, usageLimit = false) { super(message, { retryable }); this.name = 'CursorError'; this.usageLimit = usageLimit; }
+  /** A monthly cap lifts at the next UTC month (Cursor's billing reset), not in a minute. */
+  readonly resetsAt?: number;
+  constructor(message: string, retryable = false, usageLimit = false, now = Date.now()) {
+    super(message, { retryable }); this.name = 'CursorError'; this.usageLimit = usageLimit;
+    if (usageLimit && /monthly usage limit/i.test(message)) { const d = new Date(now); this.resetsAt = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) / 1000; }
+  }
 }
 
 function assertCursorControls(request: ResponsesBody): void {
