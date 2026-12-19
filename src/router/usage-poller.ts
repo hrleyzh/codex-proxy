@@ -62,10 +62,24 @@ export function codexSnapshot(result: unknown, now: number): UsageSnapshot | und
   }
   const credits = isRecord(limits.credits) ? limits.credits : {};
   const snap: UsageSnapshot = { updatedAt: now, windows, overage: credits.hasCredits === true };
+  // A seat with credits keeps serving past its included windows, billed to its individual credit limit.
+  const paidAllowed = credits.hasCredits === true && limits.spendControlReached !== true;
+  if (credits.hasCredits === true) {
+    snap.creditAccess = { allowed: paidAllowed, observedAt: now };
+    const limit = isRecord(individual) ? num(individual.limit) : undefined;
+    const used = isRecord(individual) ? num(individual.used) : undefined;
+    if (used !== undefined) snap.credits = { enabled: paidAllowed, used, limit: limit ?? null, currency: isRecord(individual) && typeof individual.unit === 'string' ? individual.unit : 'credit', observedAt: now, resetsAt: isRecord(individual) ? epoch(individual.resetsAt) : null };
+  }
   const resets = windows.map(w => w.resetsAt ?? 0);
   if (limits.spendControlReached === true) { snap.blocked = 'spend limit reached'; snap.blockedUntil = isRecord(individual) ? epoch(individual.resetsAt) : null; }
   else if (typeof limits.rateLimitReachedType === 'string') { snap.blocked = `limit reached (${limits.rateLimitReachedType})`; snap.blockedUntil = resets.length ? Math.max(...resets) : null; }
-  if (isRecord(result) && result.ordinaryUsageAllowed === false && !snap.blocked) { snap.blocked = 'ordinary usage not allowed'; snap.blockedUntil = null; }
+  // Included usage is spent. With credits the seat still serves on paid usage (live Dec 19: weekly 100%,
+  // ordinaryUsageAllowed false, a real turn completed and drew from the individual credit limit), so it
+  // ranks as an exhausted window that the paid-credit fallback may take. Without credits it is a hard stop.
+  if (isRecord(result) && result.ordinaryUsageAllowed === false && !snap.blocked) {
+    if (!paidAllowed) { snap.blocked = 'ordinary usage not allowed'; snap.blockedUntil = null; }
+    else if (!windows.some(w => w.used >= 1)) windows.push({ name: 'included', used: 1, resetsAt: Math.max(0, ...resets) || null, minutes: MONTH_MIN });
+  }
   // A free plan reports usage windows and even a credit balance, but GPT models reject its requests.
   if (limits.planType === 'free' && !snap.blocked) { snap.blocked = 'free plan'; snap.blockedUntil = null; }
   return snap;
