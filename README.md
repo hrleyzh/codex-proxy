@@ -489,7 +489,7 @@ Everything has a default; set only what you need.
 | `PROVIDER_MAX_QUEUED` | `64` | Maximum queued turns per account before reporting overload |
 | `STREAM_BUFFER_BYTES` | `33554432` | Maximum queued output bytes per SSE/WebSocket client, including complete event frames |
 | `IMAGE_CACHE_BYTES` | `67108864` | Maximum retained fitted-image bytes (also capped at 64 entries) |
-| `UPSTREAM_TIMEOUT_MS` | `900000` | Timeout for requests to `chatgpt.com` |
+| `UPSTREAM_TIMEOUT_MS` | `900000` | Idle timeout for GPT streams. Buffered GPT summaries retry after at most 120 seconds of silence. Each upstream chunk resets the timer. |
 | `UPSTREAM_CAPACITY_RECOVERY_MS` | `120000` | Recovery window from the first GPT overload; `0` prevents capacity retries |
 | `UPSTREAM_CAPACITY_RETRY_BASE_MS` | `1000` | Initial GPT capacity retry delay, doubled with jitter up to 15 s |
 | `UPSTREAM_CAPACITY_HEARTBEAT_MS` | `10000` | Progress cadence while holding GPT metadata or recovering capacity |
