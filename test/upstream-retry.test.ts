@@ -75,7 +75,7 @@ test('compaction survives a transient 507, and a lasting one reaches Codex as 50
 test('a slow but steady compaction stream outlives the timeout, which bounds silence like native SSE', async () => {
   const app = await fixtureRouter({
     summaryKey: Buffer.alloc(32, 7),
-    upstreamTimeoutMs: 150,
+    compactionIdleMs: 150,
     upstreamFetch: async (_url, init) => {
       const request = JSON.parse(String(init.body)) as ResponsesBody;
       const text = await streamResponse(responseObject(request, { text: 'SUMMARY', toolCalls: [], usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } })).text();

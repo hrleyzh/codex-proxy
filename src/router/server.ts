@@ -40,8 +40,10 @@ export type RouterOptions = {
   /** 32-byte key for compaction capsules. Without it, compaction for subscription models is off. */
   summaryKeyFile?: string;
   upstreamFetch?: UpstreamFetch;
-  /** Whole-request cap for GPT calls; long compactions can exceed several minutes. */
+  /** Idle timeout for GPT streams. */
   upstreamTimeoutMs?: number;
+  /** A shorter silence limit for buffered GPT summaries. */
+  compactionIdleMs?: number;
   /** Progress cadence for buffered subscription responses. */
   heartbeatMs?: number;
   bridgeModels?: readonly string[];
@@ -157,6 +159,7 @@ export function startRouter(options: RouterOptions) {
   };
   const upstreamFetch = withPolicy(base);
   const timeoutMs = options.upstreamTimeoutMs ?? 900_000;
+  const compactionIdleMs = Math.min(timeoutMs, options.compactionIdleMs ?? 120_000);
 
   const stateDir = options.summaryKeyFile ? dirname(options.summaryKeyFile) : undefined;
   const codec = options.summaryKeyFile ? new SummaryCodec(readFileSync(options.summaryKeyFile)) : undefined;
@@ -337,6 +340,7 @@ export function startRouter(options: RouterOptions) {
     try {
       return await summarize(body, headers, signal, offline);
     } catch (error) {
+      if (!signal.aborted && transportError(error)?.timedOut) logSafe('compact-timeout', { local: isLocalModel(body.model) });
       // A refused summarizer would otherwise wedge the chat: every retry resends the same flagged
       // transcript. Seal a model-free handoff instead (verbatim requests, receipts, recent replies).
       if (!codec || signal.aborted || !isSafetyRefusal(error)) throw error;
@@ -368,8 +372,9 @@ export function startRouter(options: RouterOptions) {
       response = await runLocal(request, signal, { reconnect: offline !== undefined });
     } else {
       const { type: _type, previous_response_id: _previous, ...clean } = request;
-      // Streamed like other turns, so bound silence rather than total time; native allows long compactions.
-      const idle = idleDeadline(signal, timeoutMs);
+      // Codex receives progress frames while the summary is buffered. Only upstream bytes
+      // refresh this deadline, so a long stream can finish and a silent one can retry.
+      const idle = idleDeadline(signal, compactionIdleMs);
       const forwarded = jsonHeaders(headers, { stripCodexMetadata: true });
       const upstream = await runAccount(request, signal, () => watchBody(offline
         ? connectUpstream(upstreamFetch, '/responses', forwarded, { ...clean, model: request.model, input: request.input }, idle, signal, offline)
@@ -384,6 +389,10 @@ export function startRouter(options: RouterOptions) {
         if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') streamedText += event.delta;
         if (event.type === 'response.completed' && isRecord(event.response)) response = event.response as ResponseObject;
         if (event.type === 'response.failed' || event.type === 'response.incomplete' || event.type === 'error') terminal = event;
+      }).catch(error => {
+        // Aborting the upstream reader can surface as EOF. Keep the actual deadline reason.
+        idle.signal.throwIfAborted();
+        throw error;
       });
       if (terminal && terminal.type !== 'response.incomplete') {
         const failure = upstreamStreamFailure(terminal, 'compaction');
@@ -399,7 +408,10 @@ export function startRouter(options: RouterOptions) {
     const items = response?.output?.length ? response.output : streamedItems.snapshot();
     const summary = messageText(items) || streamedText;
     if (!response || !summary) {
-      log.warn('compact-output', { items: items.length, terminal: terminal?.type ?? 'response.completed' });
+      logSafe('compact-output', {
+        items: items.length, messages: items.filter(item => item.type === 'message').length,
+        textChars: summary.length, terminal: terminal?.type ?? (response ? 'response.completed' : 'missing'),
+      });
       // An empty reply is a model hiccup, not a fault in the request: 502 so Codex retries it.
       throw new UpstreamStatusError('Compaction produced no continuation summary; Codex will retry', 502);
     }

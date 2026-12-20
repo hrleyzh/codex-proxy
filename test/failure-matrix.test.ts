@@ -426,6 +426,34 @@ describe('gpt models × upstream failure modes', () => {
     }
   });
 
+  test('compaction: client heartbeats cannot hide upstream silence, and the same request can retry', async () => {
+    let attempts = 0;
+    const app = await fixtureRouter({
+      summaryKey: Buffer.alloc(32, 5), heartbeatMs: 10, compactionIdleMs: 100,
+      upstreamFetch: async (_url, init) => {
+        const body = JSON.parse(String(init.body)) as ResponsesBody;
+        if (++attempts === 1) {
+          return new Response(new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('data: {"type":"response.created"}\n\n'));
+            },
+          }));
+        }
+        return streamResponse(responseObject(body, OK));
+      },
+    });
+    const compaction = request(GPT, { input: [{ role: 'user', content: 'hi' }, { type: 'compaction_trigger' }] });
+    try {
+      expect(await socketTurn(app, compaction, 1500)).toMatchObject({
+        type: 'response.failed', response: { error: { code: 'server_error', message: 'Model connection timed out. Retrying.' } },
+      });
+      expect(await socketTurn(app, compaction)).toMatchObject({
+        type: 'response.completed', response: { output: [{ type: 'compaction' }] },
+      });
+      expect(attempts).toBe(2);
+    } finally { await app.close(); }
+  });
+
   test('compaction: a transient 5xx recovers, a lasting one carries the real status, and the summary route works', async () => {
     let failuresLeft = 3; let calls = 0; let status = 502;
     const app = await fixtureRouter({ summaryKey: Buffer.alloc(32, 5), upstreamFetch: async (_url, init) => {
