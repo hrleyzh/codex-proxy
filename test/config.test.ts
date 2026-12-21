@@ -169,3 +169,12 @@ test('standard policy can be selected for secondary and additional accounts', ()
     expect(() => loadConfig({ HOME: '/h', ADDITIONAL_CODEX_ACCOUNTS: JSON.stringify([{ home: '/third', prefix: 'third', label: 'Third', ...entry }]) })).toThrow();
   }
 });
+
+test('discounted Fast requires a pinned Standard account and explicit model scope', () => {
+  const account = { home: '/work', prefix: 'work', label: 'Work', standard: true, expectedAccountId: 'space', models: ['gpt-demo'], fastAtStandardRate: ['gpt-demo'] };
+  const config = (changes: object) => loadConfig({ HOME: '/h', ADDITIONAL_CODEX_ACCOUNTS: JSON.stringify([{ ...account, ...changes }]) });
+  expect(config({}).additionalAccounts[0]).toMatchObject(account);
+  for (const changes of [{ expectedAccountId: undefined }, { standard: false }, { models: undefined }, { fastAtStandardRate: true }, { fastAtStandardRate: ['gpt-other'] }]) {
+    expect(() => config(changes)).toThrow();
+  }
+});

@@ -6,6 +6,7 @@ import type { UpstreamFetch } from './upstream';
 import { logSafe } from '../log';
 import { isRecord, type JsonRecord } from '../json';
 import { requestJson, requestOptions, rewriteJson } from './json-request';
+import { businessFastCheck } from './business-fast';
 import { abortable } from '../transport';
 
 export type AccountOptions = {
@@ -17,6 +18,7 @@ export type AccountOptions = {
   models?: readonly string[];
   fastest?: boolean;
   standard?: boolean;
+  fastAtStandardRate?: readonly string[];
   reasoningEffort?: string;
   /** Serves Codex's native tool endpoints (image generation, web search) when the client's own login is not entitled to them. */
   hostedTools?: boolean;
@@ -128,12 +130,12 @@ async function refreshCatalog(options: AccountOptions): Promise<void> {
   await nativeAccountRequest(options, 'model/list', {});
 }
 
-type Identity = { token: string; account: string; expires: number };
+type Identity = { token: string; account: string; expires: number; business: boolean };
 
 export class AccountUpstream {
   private refreshing?: Promise<void>;
   private cataloging?: Promise<void>;
-  constructor(private options: AccountOptions, private upstream: UpstreamFetch) {
+  constructor(private options: AccountOptions, private upstream: UpstreamFetch, private fastIncluded = businessFastCheck()) {
     validateAccountPrefix(options.prefix);
   }
   private async identity(): Promise<Identity> {
@@ -143,9 +145,13 @@ export class AccountUpstream {
     if (typeof token !== 'string' || typeof idToken !== 'string' || typeof account !== 'string') throw new Error('Invalid secondary login');
     if (this.options.expectedEmail && claims(idToken).email !== this.options.expectedEmail) throw new Error('Wrong secondary identity');
     if (this.options.expectedAccountId && account !== this.options.expectedAccountId) throw new Error('Wrong secondary workspace');
-    const expires = claims(token).exp;
+    const payload = claims(token);
+    const expires = payload.exp;
+    const plan = payload['https://api.openai.com/auth'];
+    const business = record(plan) && plan.chatgpt_account_id === account
+      && (plan.chatgpt_plan_type === 'self_serve_business_prolite' || plan.chatgpt_plan_type === 'team');
     if (typeof expires !== 'number') throw new Error('Invalid secondary token expiry');
-    return { token, account, expires };
+    return { token, account, expires, business };
   }
   private async ready(force = false): Promise<Identity> {
     let identity = await this.identity();
@@ -236,17 +242,27 @@ export class AccountUpstream {
     signal?.throwIfAborted();
     if (!readable) throw new BackendError('Secondary model cache unavailable; refresh its native model catalog');
     if (!row) throw new BackendError('Unsupported secondary Codex model; refresh its native model catalog');
-    let tier = body.service_tier;
-    if (this.options.standard) tier = 'default';
-    else if (this.options.fastest) {
-      const tiers = Array.isArray(row.service_tiers) ? row.service_tiers.filter(record).map(value => value.id) : [];
-      tier = tiers.includes('ultrafast') ? 'ultrafast' : tiers.includes('priority') ? 'priority' : 'default';
-    }
-    logSafe('account-speed', { account: this.options.prefix, model: native, tier });
-    const outbound = rewriteJson(snapshot, { model: native, ...(tier === undefined ? {} : { service_tier: tier }),
-      ...(this.options.reasoningEffort ? { reasoning: { ...(record(body.reasoning) ? body.reasoning : {}), effort: this.options.reasoningEffort } } : {}),
-    });
-    const response = await upstream(url, requestOptions(outbound, { headers: authorized(identity) }));
+    const tiers = Array.isArray(row.service_tiers) ? row.service_tiers.filter(record).map(value => value.id) : [];
+    let outbound: RequestInit | undefined;
+    const send = async (current: Identity) => {
+      let tier = body.service_tier;
+      if (this.options.standard) {
+        const eligible = this.options.fastAtStandardRate?.includes(native) && tiers.includes('priority')
+          && current.account === this.options.expectedAccountId && current.business;
+        tier = eligible && await abortable(this.fastIncluded(), signal) ? 'priority' : 'default';
+      } else if (this.options.fastest) {
+        tier = tiers.includes('ultrafast') ? 'ultrafast' : tiers.includes('priority') ? 'priority' : 'default';
+      }
+      logSafe('account-speed', { account: this.options.prefix, model: native, tier });
+      // Reuse the serialized history on auth retry unless eligibility changed.
+      if (!outbound || requestJson(outbound)?.service_tier !== tier) {
+        outbound = rewriteJson(snapshot, { model: native, ...(tier === undefined ? {} : { service_tier: tier }),
+          ...(this.options.reasoningEffort ? { reasoning: { ...(record(body.reasoning) ? body.reasoning : {}), effort: this.options.reasoningEffort } } : {}),
+        });
+      }
+      return upstream(url, requestOptions(outbound, { headers: authorized(current) }));
+    };
+    const response = await send(identity);
     if (response.status !== 401) return response;
     // Like native Codex, a 401 earns one forced refresh and one retry; a failed refresh keeps the original 401.
     try { identity = await abortable(this.ready(true), signal); }
@@ -257,6 +273,6 @@ export class AccountUpstream {
     if (signal?.aborted) { await response.body?.cancel().catch(() => {}); throw signal.reason; }
     logSafe('account-unauthorized', { account: this.options.prefix, refreshed: true });
     await response.body?.cancel();
-    return upstream(url, requestOptions(outbound, { headers: authorized(identity) }));
+    return send(identity);
   }
 }

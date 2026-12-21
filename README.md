@@ -217,6 +217,13 @@ Speed policies are independently opt-in:
 - `ACCOUNT_SPEED_POLICY=standard` fixes secondary GPT requests to Standard,
   overriding saved Fast/Ultrafast selections. Additional accounts accept
   `standard: true` instead of `fastest: true`.
+- For a Business account with `standard: true`, `expectedAccountId` and an explicit
+  `models` list, set `"fastAtStandardRate": ["gpt-6.3-astra"]` to request Fast
+  only while the [public rate card](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business)
+  explicitly offers Standard rates for both included usage and credits. On eligible
+  requests the router checks the public page at most hourly after a successful read,
+  without account data. An unrecognized offer, timeout or expired UTC date keeps
+  Standard. The policy never requests Ultrafast.
 - `PRIMARY_SPEED_POLICY=standard` fixes primary GPT response requests to Standard,
   even when a prior model left a Fast/Ultrafast selection. It works without a second
   account, too.
