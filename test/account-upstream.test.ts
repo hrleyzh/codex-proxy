@@ -479,3 +479,39 @@ test('native tool routes fall back to the hosted-tools account when the client l
     expect(calls).toHaveLength(1);
   } finally { server.stop(true); }
 });
+
+test('Business offer selects only Fast, only for the opted-in model and eligible workspace, including after refresh', async () => {
+  const { options, home, write } = await fixture();
+  const exp = Date.now() / 1000 + 3600;
+  const business = () => Bun.write(home + '/auth.json', JSON.stringify({
+    auth_mode: 'chatgpt', tokens: {
+      access_token: jwt({ exp, 'https://api.openai.com/auth': { chatgpt_plan_type: 'self_serve_business_prolite', chatgpt_account_id: 'secondary-space' } }),
+      id_token: jwt({ email: options.expectedEmail }), account_id: 'secondary-space',
+    },
+  }));
+  const calls: unknown[] = [];
+  let included = true, retry = false;
+  const router = new AccountUpstream({
+    ...options, standard: true, fastAtStandardRate: ['gpt-6-astra'], refresh: async () => { await write(exp); },
+  }, async (_, init) => {
+    calls.push(requestJson(init)?.service_tier);
+    if (retry) { retry = false; return new Response('', { status: 401 }); }
+    return new Response('{}');
+  }, async () => included);
+  const turn = () => router.fetch(target, request('secondary-gpt-6-astra', 'ultrafast'));
+  await turn();
+  await business();
+  await router.fetch(target, request('secondary-gpt-6.1-sol', 'priority'));
+  included = false;
+  await turn();
+  included = true;
+  retry = true;
+  await turn();
+  expect(calls).toEqual(['default', 'default', 'default', 'priority', 'default']);
+  await business();
+  await Bun.write(home + '/models_cache.json', JSON.stringify({ models: [
+    { slug: 'gpt-6-astra', visibility: 'list', service_tiers: [{ id: 'ultrafast' }] },
+  ] }));
+  await turn();
+  expect(calls.at(-1)).toBe('default');
+});

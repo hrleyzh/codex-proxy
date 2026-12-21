@@ -43,12 +43,18 @@ function additionalAccounts(env: Env, codexHome: string): (AccountOptions & { la
     if (entry.reasoningEffort !== undefined && (typeof entry.reasoningEffort !== 'string' || !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(entry.reasoningEffort))) throw new Error('Invalid additional account reasoning effort');
     const models = entry.models;
     if (models !== undefined && (!Array.isArray(models) || !models.length || models.some(model => typeof model !== 'string' || !/^gpt-[a-z0-9][a-z0-9.-]*$/.test(model)))) throw new Error('Additional account models must contain native GPT model slugs');
+    const fastAtStandardRate = entry.fastAtStandardRate;
+    if (fastAtStandardRate !== undefined && (entry.standard !== true || !entry.expectedAccountId || !Array.isArray(models)
+      || !Array.isArray(fastAtStandardRate) || !fastAtStandardRate.length || fastAtStandardRate.some(model => !models.includes(model)))) {
+      throw new Error('fastAtStandardRate requires standard, expectedAccountId and a subset of configured models');
+    }
     return { home: entry.home, prefix: entry.prefix, label: entry.label,
       binary: typeof entry.binary === 'string' ? entry.binary : 'codex',
       expectedEmail: typeof entry.expectedEmail === 'string' ? entry.expectedEmail : undefined,
       expectedAccountId: typeof entry.expectedAccountId === 'string' ? entry.expectedAccountId : undefined,
       fastest: entry.fastest === true,
       standard: entry.standard === true,
+      fastAtStandardRate,
       hostedTools: entry.hostedTools === true,
       reasoningEffort: typeof entry.reasoningEffort === 'string' ? entry.reasoningEffort : undefined,
       models: Array.isArray(models) ? models as string[] : undefined,
