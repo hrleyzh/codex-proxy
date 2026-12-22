@@ -49,7 +49,7 @@ test('native auth rejects strangers, wrong accounts and browser origins; follows
 });
 test('Claude pins aliases, preserves client tools, excludes hosted tools and service tier',()=>{
  const request=adaptRequest({model:'opus',tools:[{type:'web_search'},{type:'image_generation'},{type:'namespace',name:'functions',tools:[]}],service_tier:'priority',instructions:'Keep me'},claudeBackend);
- expect(request.model).toBe('claude-opus-5-5');expect(request.tools).toHaveLength(1);expect(request.web_search).toBe('offered');expect(request.instructions).toContain('(image_generation)');expect(request.service_tier).toBeUndefined();expect(request.instructions).toContain('Keep me');expect(request.instructions).toContain('unavailable');
+ expect(request.model).toBe('claude-opus-5-6');expect(request.tools).toHaveLength(1);expect(request.web_search).toBe('offered');expect(request.instructions).toContain('(image_generation)');expect(request.service_tier).toBeUndefined();expect(request.instructions).toContain('Keep me');expect(request.instructions).toContain('unavailable');
  expect(()=>adaptRequest({model:'claude-unknown'},claudeBackend)).toThrow();
 });
 test('headers preserve native OpenAI auth while removing websocket transport metadata',()=>{

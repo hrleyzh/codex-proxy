@@ -61,6 +61,9 @@ test('Cursor applies the legacy image exception only to computer outputs, includ
 });
 test('Cursor model parameters are family specific and unsupported effort is refused',()=>{
  expect(cursorSelection('muse-wonder-1.0','max',true)).toEqual({id:'muse-wonder-1.0',params:[{id:'reasoning_effort',value:'max'},{id:'context',value:'300k'}]});
+ for(const model of ['claude-opus-5-6','claude-sonnet-5-6']){
+  expect(cursorSelection(model,'medium',true)).toEqual({id:model,params:[{id:'reasoning_effort',value:'medium'},{id:'context',value:'1m'}]});
+ }
  expect(cursorSelection('kimi-k3','max').params).toEqual([{id:'reasoning',value:'max'}]);
  expect(cursorSelection('grok-4.7','xhigh',true).params).toContainEqual({id:'fast',value:'true'});
  expect(cursorSelection('grok-4.7','xhigh').params).toContainEqual({id:'reasoning_effort',value:'xhigh'});

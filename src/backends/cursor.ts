@@ -30,6 +30,8 @@ const CURSOR_MODELS = {
   // Grok 4.7: Cursor discovery lists a 500k context, but a run requested at 500k never reaches
   // RUN_LIFECYCLE_STATUS_FINISHED (probed 2026-10-13, text-only prompt); 256k is the largest that works.
   'grok-4.7': { name: 'Grok 4.7', efforts: ['low', 'medium', 'high', 'xhigh'], parameter: 'reasoning_effort', context: '256k', window: 256_000, vision: true, fast: true },
+  'claude-opus-5-6': { name: 'Opus 5.6 via Cursor', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], parameter: 'reasoning_effort', context: '1m', window: 1_000_000, vision: true, fast: false },
+  'claude-sonnet-5-6': { name: 'Sonnet 5.6 via Cursor', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], parameter: 'reasoning_effort', context: '1m', window: 1_000_000, vision: true, fast: false },
   'claude-opus-5-5': { name: 'Opus 5.5 via Cursor', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], parameter: 'effort', context: '1m', window: 1_000_000, vision: true, fast: true },
   // Cursor advertises 1m, but currently rejects that selection as invalid parameters; 300k is verified.
   'muse-wonder-1.0': { name: 'Muse Wonder', efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'], parameter: 'reasoning_effort', context: '300k', window: 300_000, vision: true, fast: false },
@@ -954,7 +956,7 @@ function isCodexTool(call: unknown): boolean {
 
 export function createCursorBackend(options: CursorOptions): CursorBackend {
   if (![options.authFile, options.cwd].every(isAbsolute) || !/^[a-z][a-z0-9-]*$/.test(options.prefix) || ['gpt', 'grok', 'claude'].includes(options.prefix) || !options.expectedEmail || !options.expectedUserId) throw new Error('Cursor requires absolute paths, account identity and a model namespace');
-  const exposed: CursorModel[] = ['kimi-k3', 'grok-4.7', 'claude-opus-5-5', 'muse-wonder-1.0', 'gemini-4-neon', 'gpt-6.2-sol', 'glm-5p3', 'claude-sonnet-5-5', 'claude-fable-5-2', 'gpt-6.3-astra'];
+  const exposed = Object.keys(CURSOR_MODELS) as CursorModel[];
   const runtime = new CursorRuntime(options);
   return {
     name: `Cursor (${options.label})`, reservedPrefix: `${options.prefix}-`,

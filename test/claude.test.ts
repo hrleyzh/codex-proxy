@@ -155,7 +155,7 @@ test('a forced tool choice turns thinking off; aliases resolve and unknown effor
   expect(sent().thinking).toBeUndefined();
   await claude.run(hello({ tools: TOOLS, tool_choice: { type: 'function', name: 'exec_command' } as never }));
   expect(sent(1)).toMatchObject({ tool_choice: { type: 'tool', name: 'exec_command' } });
-  expect(['opus', 'sonnet', 'haiku', 'claude-fable-5-1'].map(model => claudeBackend.models[model])).toEqual(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-1']);
+  expect(['opus', 'sonnet', 'haiku', 'claude-fable-5-1'].map(model => claudeBackend.models[model])).toEqual(['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-1']);
   expect(() => resolveModel('gpt-6')).toThrow('Unsupported Claude model');
   await expect(claude.run(hello({ reasoning: { effort: 'ultra' } }))).rejects.toThrow('Unsupported Claude reasoning effort');
   expect(estimateVisibleTokens('hello')).toBe(2);
