@@ -31,6 +31,13 @@ test('additional organizations reject shared profiles, aliases, namespaces and i
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('a team profile serves the selected 5.6 variants alongside pinned 5.5 chats', () => {
+  const models = ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5'];
+  const { backend } = createClaudeAccountBackend({ configDir: join(tmpdir(), 'team-profile'), prefix: 'team', label: 'Team', models });
+  for (const model of models) expect(backend.models['team-' + model]).toBe(model);
+  expect(backend.catalog?.map(row => row.displayName)).toEqual(['Opus 5.6 (Team)', 'Sonnet 5.6 (Team)', 'Opus 5.5 (Team)']);
+});
+
 test('same-email organizations isolate identity, medium effort and standard-speed inference', async () => {
   const first = anthropicFixture({ email: 'same@example.com', org: 'org_first' });
   const second = anthropicFixture({ email: 'same@example.com', org: 'org_second' });

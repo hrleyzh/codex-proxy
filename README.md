@@ -280,7 +280,7 @@ bun start
 ```
 
 Keep these variables set for both catalog generation and the router, then reopen
-Codex. The picker adds **Opus 5.5 (Secondary)** and **Fable 5.1 (Secondary)** while
+Codex. The picker adds **Opus 5.6 (Secondary)**, **Opus 5.5 (Secondary)** and **Fable 5.1 (Secondary)** while
 preserving the primary entries. Each account has its own login, token refresh and
 persisted quota snapshot. Switching accounts replays
 the shared Codex history to the selected account. A failed login or exhausted
@@ -288,7 +288,7 @@ account never falls back to the other Claude subscription. The optional Cursor
 quota policy below applies only to secondary Opus when explicitly enabled.
 
 Only enable models that the second subscription can use. `CLAUDE_ACCOUNT_MODELS`
-optionally selects a comma-separated subset of `claude-opus-5-5,claude-fable-5-1,claude-fable-5-2`.
+optionally selects a comma-separated subset of `claude-opus-5-6,claude-sonnet-5-6,claude-opus-5-5,claude-fable-5-1,claude-fable-5-2`.
 `CLAUDE_ACCOUNT_REASONING_EFFORT=medium` fixes both the account's requests and
 picker rows at medium, including when a saved chat requests another effort.
 `CLAUDE_ACCOUNT_SPEED_POLICY=fastest` requests `speed: "fast"` for Fable 5.2
@@ -362,7 +362,7 @@ bun run catalog
 bun start
 ```
 
-The picker adds **Kimi K3 (Work)**, **Grok 4.7 (Work)**, **Opus 5.5 via
+The picker adds **Kimi K3 (Work)**, **Grok 4.7 (Work)**, **Opus 5.6 via Cursor (Work)**, **Sonnet 5.6 via Cursor (Work)**, **Opus 5.5 via
 Cursor (Work)** and **Muse Wonder (Work)**, with their own supported reasoning
 choices. Kimi is text-only with a conservative 200K context cap; Grok supports
 images and 256K, Opus images and 1M, and Muse Wonder images and 300K. Reopen

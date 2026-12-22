@@ -21,9 +21,15 @@ import { Admission } from './admission';
 import { claudeLimits, ClaudeUsageLimitError, ClaudeUsageLimits, rateLimitInfo } from './claude-limits';
 import { AccountAuthenticationError, accountAuthRequired, BackendError, CONTEXT_OVERFLOW_TEXT, contextOverflowError, OVERLOADED_TEXT, overloadedError, retryOnce, UsageLookupError, type SubscriptionBackend } from './contract';
 
-const MODEL_ALIASES: Readonly<Record<string, string>> = { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5', haiku: 'claude-haiku-5-5' };
+const MODEL_ALIASES: Readonly<Record<string, string>> = { opus: 'claude-opus-5-6', sonnet: 'claude-sonnet-5-6', haiku: 'claude-haiku-5-5' };
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-const SECONDARY_MODELS: Readonly<Record<string, string>> = { 'claude-opus-5-5': 'Opus 5.5', 'claude-fable-5-1': 'Fable 5.1', 'claude-fable-5-2': 'Fable 5.2' };
+const PRIMARY_MODELS = {
+  'claude-opus-5-6': 'Opus 5.6',
+  'claude-sonnet-5-6': 'Sonnet 5.6',
+  'claude-opus-5-5': 'Opus 5.5',
+  'claude-fable-5-1': 'Fable 5.1',
+};
+const SECONDARY_MODELS: Readonly<Record<string, string>> = { ...PRIMARY_MODELS, 'claude-fable-5-2': 'Fable 5.2' };
 const FAST_MODELS = new Set(['claude-opus-5-5', 'claude-fable-5-2']);
 const FAST_MODE_COOLDOWN_MS = 5 * 60_000;
 const FAST_MODE_REFUSAL = /^fast mode (?:is |has been )?(?:not enabled|disabled|not available|unavailable|not supported|unsupported)\b/i;
@@ -608,10 +614,10 @@ const claudeModel = (slug: string, displayName: string) => ({
 
 export const claudeBackend: SubscriptionBackend = {
   name: 'Claude',
-  models: { 'claude-opus-5-5': 'claude-opus-5-5', 'claude-fable-5-1': 'claude-fable-5-1', ...MODEL_ALIASES },
+  models: { ...Object.fromEntries(Object.keys(PRIMARY_MODELS).map(model => [model, model])), ...MODEL_ALIASES },
   reservedPrefix: 'claude-',
   hostedTools: CLAUDE_HOSTED_TOOLS,
-  catalog: [claudeModel('claude-opus-5-5', 'Opus 5.5'), claudeModel('claude-fable-5-1', 'Fable 5.1')],
+  catalog: Object.entries(PRIMARY_MODELS).map(([model, name]) => claudeModel(model, name)),
   assertAvailable: (model) => claudeLimits.assertAvailable(model),
   assertRequestControls: request => { claudeOutputFormat(request); },
   run: (request, signal, sink) => primaryClaudeAccount.run(request, signal, sink),
@@ -629,7 +635,7 @@ export function createClaudeAccountBackend(options: SecondaryClaudeOptions) {
   const primary = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude');
   if (canonical(options.configDir) === canonical(primary)) throw new Error('CLAUDE_ACCOUNT_CONFIG_DIR must differ from the primary Claude profile');
   const account = new ClaudeAccount(options);
-  const selected = [...new Set(options.models ?? ['claude-opus-5-5', 'claude-fable-5-1'])];
+  const selected = [...new Set(options.models ?? ['claude-opus-5-6', 'claude-opus-5-5', 'claude-fable-5-1'])];
   if (!selected.length || selected.some(model => !Object.hasOwn(SECONDARY_MODELS, model)))
     throw new Error('CLAUDE_ACCOUNT_MODELS must contain supported native Claude model slugs');
   const models = Object.fromEntries(selected.map(model => [`${options.prefix}-${model}`, model]));
