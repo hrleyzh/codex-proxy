@@ -127,6 +127,24 @@ test('admission bounds active work, prioritizes continuations, aborts queued wor
   await expect(cancelled).rejects.toThrow('cancelled'); hold(); (await gate.acquire())();
 });
 
+test('old queued turns cannot be starved by later tool results, including at the tie boundary', async () => {
+  let now = 0;
+  const gate = new Admission('Fixture', 1, 8, () => now);
+  const release = await gate.acquire();
+  const order: string[] = [];
+  const enqueue = (name: string, priority = 0) => gate.acquire(undefined, priority).then(done => { order.push(name); done(); });
+  const work = [enqueue('fresh'), enqueue('same-time')];
+  now = 11_999;
+  work.push(enqueue('recent-tool', 1));
+  now = 12_000;
+  work.push(enqueue('tie', 1));
+  now = 30_000;
+  work.push(enqueue('late-tool', 1));
+  release();
+  await Promise.all(work);
+  expect(order).toEqual(['recent-tool', 'fresh', 'same-time', 'tie', 'late-tool']);
+});
+
 test('Cursor limits actual simultaneous SDK starts and cancels queued requests before model execution', async () => {
   const restore = env('CURSOR_MAX_ACTIVE', '2'); const f = await scriptedCursor(); const controller = new AbortController();
   const attempts = Array.from({ length: 8 }, (_, index) => f.backend.run({ model: 'kimi-k3', input: `HANG ${index}`, reasoning: { effort: 'high' } }, controller.signal));

@@ -24,7 +24,7 @@ import { upstreamAdmission } from './admission';
 import { NativeAuth } from './auth';
 import { AccountUpstream, accountModel, standardPrimaryFetch, type AccountOptions } from './account-upstream';
 import { CompactionBridge, DEFAULT_BRIDGE_MODELS, dropForeignReasoning, normalizeAgentPayloads, normalizeToolSearchIds, restoreAgentMessages, type BridgeFlight, type BridgeRefusal } from './bridge';
-import { compactRequest, fallbackSummary, portableSummary, SummaryCodec } from './capsule';
+import { compactRequest, fallbackSummary, prepareSummary, SummaryCodec } from './capsule';
 import { HistoryCache, HistoryMiss } from './history';
 import { CompletedItems, completionObserver, observeResponse } from './response-history';
 import { localResponse, prewarmLocal } from './local';
@@ -337,30 +337,35 @@ export function startRouter(options: RouterOptions) {
    * decides itself whether to go pending.
    */
   async function compact(body: ResponsesBody, headers: Headers, signal: AbortSignal, offline?: () => void): Promise<ResponseObject> {
+    signal.throwIfAborted();
+    if (!codec) throw new Error('Local compaction key unavailable');
+    const input = Array.isArray(body.input) ? body.input : [];
+    const started = performance.now();
+    const pack = prepareSummary(input); // Check capacity before spending a generation.
+    const prepared = performance.now();
     try {
-      return await summarize(body, headers, signal, offline);
+      const result = await summarize(body, headers, signal, pack, offline);
+      logSafe('compact-finished', { local: isLocalModel(body.model), items: input.length,
+        prepareMs: prepared - started, elapsedMs: performance.now() - started });
+      return result;
     } catch (error) {
       if (!signal.aborted && transportError(error)?.timedOut) logSafe('compact-timeout', { local: isLocalModel(body.model) });
       // A refused summarizer would otherwise wedge the chat: every retry resends the same flagged
       // transcript. Seal a model-free handoff instead (verbatim requests, receipts, recent replies).
-      if (!codec || signal.aborted || !isSafetyRefusal(error)) throw error;
-      const input = Array.isArray(body.input) ? body.input : [];
+      if (signal.aborted || !isSafetyRefusal(error)) throw error;
       log.warn('compact-safety-fallback', { status: (error as UpstreamStatusError).status, code: String((error as UpstreamStatusError).fields.code ?? '') });
       return {
         id: randomId('resp'),
         object: 'response',
         status: 'completed',
         model: body.model,
-        output: [{ id: randomId('cmp'), type: 'compaction', encrypted_content: codec.seal(portableSummary(fallbackSummary(input), input)) }],
+        output: [{ id: randomId('cmp'), type: 'compaction', encrypted_content: codec.seal(pack(fallbackSummary(input))) }],
       } as ResponseObject;
     }
   }
 
-  async function summarize(body: ResponsesBody, headers: Headers, signal: AbortSignal, offline?: () => void): Promise<ResponseObject> {
-    signal.throwIfAborted();
+  async function summarize(body: ResponsesBody, headers: Headers, signal: AbortSignal, pack: (summary: string) => string, offline?: () => void): Promise<ResponseObject> {
     if (!codec) throw new Error('Local compaction key unavailable');
-    const input = Array.isArray(body.input) ? body.input : [];
-    portableSummary('', input); // Fail before spending a generation if the requests cannot fit.
     const request = compactRequest(body);
     failover?.inherit(body, request);
 
@@ -422,7 +427,7 @@ export function startRouter(options: RouterOptions) {
     const compacted: ResponseObject = {
       ...response,
       status: 'completed',
-      output: [{ id: randomId('cmp'), type: 'compaction', encrypted_content: codec.seal(portableSummary(summary, input)) }],
+      output: [{ id: randomId('cmp'), type: 'compaction', encrypted_content: codec.seal(pack(summary)) }],
     };
     return compacted;
   }
@@ -602,12 +607,9 @@ export function startRouter(options: RouterOptions) {
           fallback: base,
         });
       }
-      const fetchUpstream = ws.data.upstream && !isLocalModel(body.model) && !isCompaction(body)
-        ? withPolicy(ws.data.upstream.transport(previous)) : upstreamFetch;
-
       if (body.generate === false && ws.data.upstream && !isLocalModel(body.model) && !isCompaction(body)) {
         // Preserve upstream's real warmup ID so the first turn can continue on this connection.
-        await relayUpstreamStream(body, ws.data.headers, controller.signal, interrupt.signal, (event) => live() && send(event), send, fetchUpstream);
+        await relayUpstreamStream(body, ws.data.headers, controller.signal, interrupt.signal, (event) => live() && send(event), send, ws.data.upstream, previous);
       } else if (body.generate === false) {
         if (isLocalModel(body.model)) prewarmLocal(body);
         // Codex continues from a warmup's response id, so warmups are remembered too.
@@ -637,7 +639,7 @@ export function startRouter(options: RouterOptions) {
           }
         }, controller.signal, send, response => remember(body, response), options.heartbeatMs);
       } else {
-        await relayUpstreamStream(body, ws.data.headers, controller.signal, interrupt.signal, (event) => live() && send(event), send, fetchUpstream);
+        await relayUpstreamStream(body, ws.data.headers, controller.signal, interrupt.signal, (event) => live() && send(event), send, ws.data.upstream, previous);
       }
     } catch (error) {
       const network = transportError(error);
@@ -683,7 +685,8 @@ export function startRouter(options: RouterOptions) {
     interrupt: AbortSignal,
     forward: (event: StreamEvent) => void,
     send: (event: unknown) => void,
-    fetchUpstream: UpstreamFetch = upstreamFetch,
+    session?: UpstreamSession,
+    previous?: string,
   ): Promise<void> {
     const { type: _type, previous_response_id: _previous, ...request } = body;
     const upstreamSignal = AbortSignal.any([signal, interrupt]);
@@ -691,6 +694,7 @@ export function startRouter(options: RouterOptions) {
     // An outage before OpenAI answers keeps the turn pending with progress frames (the socket is
     // already open, so nothing about the status line is lost); a real HTTP status still arrives below.
     const queued = failover?.tracked(body) ? { ...responseObject(body, EMPTY_OUTPUT), status: 'in_progress' } : undefined;
+    const fetchUpstream = session ? withPolicy(session.transport(previous, queued?.id)) : upstreamFetch;
     let stop: (() => void) | undefined;
     if (queued) {
       idle.done();

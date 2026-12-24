@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { isRecord, type JsonRecord } from '../src/json';
 import { responseObject, streamResponse } from '../src/protocol/output';
 import type { ResponsesBody } from '../src/protocol/types';
+import { DEFAULT_POLICY, SmartRouter } from '../src/router/smart-route';
 import { withoutItemId } from '../src/router/upstream';
 import { AUTH_HEADERS, fixtureRouter } from './support';
 
@@ -345,4 +346,37 @@ test('HTTP clients retain the HTTP upstream even when native client sockets are 
     expect(await result.text()).toContain('response.completed');
     expect(http.requests).toHaveLength(1);
   } finally { await router.close(); }
+});
+
+test('queued auto turns continue with provider IDs and recover once if provider history expires', async () => {
+  const model = 'auto-gpt-6.1-sol';
+  const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: {
+    [model]: [{ slug: 'gpt-6.1-sol', usage: 'native', tier: 'work' }],
+  } }, () => ({ native: { updatedAt: Date.now() / 1000, windows: [{ name: 'weekly', used: 0, resetsAt: null, minutes: 10080 }] } }));
+  const remote = upstream((peer, request, count) => {
+    if (count === 3) return emit(peer, { type: 'error', status: 400, error: { code: 'previous_response_not_found' } });
+    complete(peer, request, count);
+  });
+  const app = await fixtureRouter({ autoRouting: { router, authFailed: () => {} },
+    upstreamWebSocket: true, upstreamSocket: remote.socket, upstreamFetch: noHttp });
+  const c = await client(app);
+  try {
+    const initial = user('x'.repeat(1_000_000));
+    const first = await c.turn(body([initial], { model }));
+    const id = response(first.terminal).id;
+    expect(id).toBeString();
+    expect(id).not.toBe('upstream-1');
+    expect(first.events.find(e => e.type === 'response.output_text.delta')?.response_id).toBe(id);
+    const second = await c.turn(body([user('next')], { model, previous_response_id: id }));
+    expect(remote.messages[1]?.previous_response_id).toBe('upstream-1');
+    expect(remote.messages[1]?.input).toEqual([user('next')]);
+    const third = await c.turn(body([user('more')], { model, previous_response_id: response(second.terminal).id }));
+    expect(remote.messages[2]?.previous_response_id).toBe('upstream-2');
+    expect(remote.messages[3]).not.toHaveProperty('previous_response_id');
+    expect(remote.messages[3]?.input).toEqual([initial, withoutItemId(assistant('synthetic-1')), user('next'), withoutItemId(assistant('synthetic-2')), user('more')]);
+    expect(third.events.filter(e => e.type === 'response.created').map(e => response(e).id)).toEqual([response(third.terminal).id]);
+    await c.turn(body([user('last')], { model, previous_response_id: response(third.terminal).id }));
+    expect(remote.messages[4]).toMatchObject({ previous_response_id: 'upstream-4', input: [user('last')] });
+    expect(remote.messages).toHaveLength(5);
+  } finally { c.close(); await app.close(); remote.close(); }
 });

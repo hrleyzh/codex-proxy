@@ -429,7 +429,8 @@ billing guarantee or change spending settings.
 ## Resource bounds and response fidelity
 
 Each configured account admits up to eight active model turns and queues at most 64 more.
-Tool-result continuations take priority over fresh turns. Queued turns can be cancelled; a full
+Tool results get a 12-second head start in queue order. Fresh work already waiting that long
+stays ahead of new continuations. This bounds overtaking, not total wait time. Queued turns can be cancelled; a full
 queue reports overload. Cursor releases its active permit when it yields tools, so a held callback
 never blocks its own continuation. Native GPT's permit lasts until its response body ends or is
 cancelled, and primary and secondary accounts have separate gates. These limits bound local work;
@@ -474,6 +475,12 @@ JSON-object mode (use a schema). Provider schema enforcement remains authoritati
 also rejects malformed JSON and supported structural violations in a completed final answer,
 without replaying the turn or any tool action. Internal compaction uses prose rather than the
 final-answer schema, and a compaction interrupt aborts its work while keeping the original history.
+
+Queued native WebSocket turns keep a client-visible ID and a provider ID on the same connection.
+A follow-up sends only new items when the client ID and the full normalized prefix both match.
+The router uses the provider ID on the wire. If the upstream has forgotten it, the router can
+replay the expanded request once before publishing output. Compaction validates and snapshots
+verbatim requests and small tool receipts once, before asking the model for a handoff.
 
 HTTP GPT JSON and SSE replies now populate the same bounded continuation history as WebSockets.
 SSE framing is incremental, supports LF/CRLF/CR and bounds complete events in UTF-8 bytes.

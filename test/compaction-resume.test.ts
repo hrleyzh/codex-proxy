@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { compactRequest, fallbackSummary, portableSummary, restorePortableSummary, SummaryCodec } from '../src/router/capsule';
+import { compactRequest, fallbackSummary, portableSummary, prepareSummary, restorePortableSummary, SummaryCodec } from '../src/router/capsule';
 import { AUTH_HEADERS, firstText, fixtureRouter, items } from './support';
 import type { ResponsesBody } from '../src/protocol/types';
 
@@ -90,4 +90,19 @@ test('a refused summarizer yields a model-free handoff that keeps requests, rece
   expect(restored.some(item => firstText(item).includes('Ship the fix and commit.'))).toBe(true);
   expect(restored.some(item => item.type === 'function_call_output')).toBe(true);
   expect(restored.at(-1)?.role).toBe('developer');
+});
+
+test('preflight freezes fitting receipts and skips oversized plaintext and escaped UTF-8 output', () => {
+  const small = { type: 'function_call_output', call_id: 'a', output: 'verified' };
+  const input = [
+    { type: 'function_call', call_id: 'a', name: 'read', arguments: '{}' }, small,
+    { type: 'function_call', call_id: 'b', name: 'read', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'b', output: 'x'.repeat(100_000) },
+    { type: 'function_call', call_id: 'c', name: 'read', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'c', output: '😀'.repeat(4100) },
+  ];
+  const pack = prepareSummary(input);
+  small.output = 'changed';
+  const restored = restorePortableSummary(pack('ready'));
+  expect(restored.filter(item => item.type === 'function_call_output')).toEqual([{ ...small, output: 'verified' }]);
 });

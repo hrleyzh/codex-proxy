@@ -21,11 +21,13 @@ export type UpstreamSessionOptions = {
   maxProvisionalMs?: number;
   now?: () => number;
 };
-type Last = { id: string; prefix: unknown[] };
+// Queued turns expose a stable local ID before an upstream account is selected.
+// Match only that client-visible ID, then send the provider's own ID on its socket.
+type Last = { id: string; clientId: string; prefix: unknown[] };
 type Connection = { socket: WebSocket; scope: string; model: string; openedAt: number; ready: Promise<void> };
 type Active = {
   id: number; started: number; connectedMs: number; reused: boolean;
-  request: JsonRecord; continued: boolean; replayed: boolean; meaningful: boolean; firstOutputMs?: number;
+  request: JsonRecord; clientId?: string; hadPrevious: boolean; matchedId: boolean; continued: boolean; replayed: boolean; meaningful: boolean; firstOutputMs?: number;
   output: CompletedItems; out: ReadableStreamDefaultController<Uint8Array>;
   signal?: AbortSignal; abort: () => void;
   provisional: Uint8Array[]; provisionalBytes: number; published: boolean; deferMetadata: boolean;
@@ -89,8 +91,8 @@ export class UpstreamSession {
   }
 
   /** Supply the client's original previous id before router history expansion removes it. */
-  transport(previousResponseId?: string): UpstreamFetch {
-    return (url, init) => this.send(url, init, previousResponseId);
+  transport(previousResponseId?: string, clientId?: string): UpstreamFetch {
+    return (url, init) => this.send(url, init, previousResponseId, clientId);
   }
   fetch: UpstreamFetch = (url, init) => this.send(url, init);
 
@@ -161,7 +163,7 @@ export class UpstreamSession {
     catch (error) { cleanup(); if (this.connection === connection) this.reset(error); throw error; }
   }
 
-  private async send(url: string, init: RequestInit, previousResponseId?: string): Promise<Response> {
+  private async send(url: string, init: RequestInit, previousResponseId?: string, clientId?: string): Promise<Response> {
     if (this.closed) throw new ProxyTransportError();
     const target = new URL(url);
     if (!this.enabled || target.origin !== 'https://chatgpt.com' || target.pathname !== '/backend-api/codex/responses') return this.options.fallback(url, init);
@@ -194,7 +196,8 @@ export class UpstreamSession {
     if (signal?.aborted) { this.busy = false; this.reset(); throw signal.reason; }
     const previous = previousResponseId ?? (typeof request.previous_response_id === 'string' ? request.previous_response_id : undefined);
     const input = request.input;
-    const continued = Boolean(previous && this.last?.id === previous && Array.isArray(input) && input.length >= this.last.prefix.length && this.last.prefix.every((item, i) => sameJson(item, input[i])));
+    const matchedId = Boolean(previous && this.last?.clientId === previous);
+    const continued = Boolean(matchedId && this.last && Array.isArray(input) && input.length >= this.last.prefix.length && this.last.prefix.every((item, i) => sameJson(item, input[i])));
     const session = this;
     let resolveHeaders!: (response: Response) => void, rejectHeaders!: (error: unknown) => void;
     const headers = new Promise<Response>((resolve, reject) => { resolveHeaders = resolve; rejectHeaders = reject; });
@@ -202,7 +205,7 @@ export class UpstreamSession {
       start(out) {
         const abort = () => session.reset(signal?.reason ?? new ProxyTransportError());
         session.active = { id: ++nextRequest, started, connectedMs: performance.now() - started, reused: opened.reused,
-          request, continued, replayed: false, meaningful: false, output: new CompletedItems(), out, signal, abort,
+          request, clientId, hadPrevious: Boolean(previous), matchedId, continued, replayed: false, meaningful: false, output: new CompletedItems(), out, signal, abort,
           provisional: [], provisionalBytes: 0, published: false, deferMetadata: continued,
           headersSettled: false, resolveHeaders, rejectHeaders, sentBytes: 0, sentItems: 0 };
         signal?.addEventListener('abort', abort, { once: true });
@@ -263,7 +266,7 @@ export class UpstreamSession {
       const output = Array.isArray(event.response.output) && event.response.output.length ? event.response.output : active.output.snapshot();
       const input = Array.isArray(active.request.input) ? active.request.input : typeof active.request.input === 'string' ? [{ role: 'user', content: active.request.input }] : [];
       // OpenAI's output carries item ids that the router strips from every replay, so compare without them.
-      this.last = { id: event.response.id, prefix: [...input, ...output.map(withoutItemId)] };
+      this.last = { id: event.response.id, clientId: active.clientId ?? event.response.id, prefix: [...input, ...output.map(withoutItemId)] };
     } else if (TERMINAL.has(event.type)) this.last = undefined;
     const terminal = TERMINAL.has(event.type);
     if (terminal) active.terminal = event.type;
@@ -310,7 +313,7 @@ export class UpstreamSession {
     active.signal?.removeEventListener('abort', active.abort);
     if (!active.headersSettled) { active.headersSettled = true; active.rejectHeaders(error ?? new ProxyTransportError()); }
     logSafe('upstream-ws-finished', { request: active.id, reused: active.reused, continued: active.continued,
-      replayed: active.replayed, connectMs: active.connectedMs, firstOutputMs: active.firstOutputMs,
+      hadPrevious: active.hadPrevious, matchedId: active.matchedId, replayed: active.replayed, connectMs: active.connectedMs, firstOutputMs: active.firstOutputMs,
       firstEventMs: active.firstEventMs, sentBytes: active.sentBytes, sentItems: active.sentItems,
       elapsedMs: performance.now() - active.started, terminal: active.terminal,
       failed: error !== undefined || active.terminal === 'error' || active.terminal === 'response.failed' });
