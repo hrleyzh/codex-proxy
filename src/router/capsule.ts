@@ -31,7 +31,7 @@ export const FOREIGN_HISTORY_ERROR =
   'OpenAI-encrypted history cannot be read by a subscription model; use GPT or a new chat with a plaintext summary';
 
 const COMPACT_INSTRUCTION =
-  'Internal compaction maintenance, not a user request. For this summarizer invocation only, return a thorough continuation summary without executing tools or answering the task. Preserve actual user requests, constraints, decisions, exact paths and identifiers, completed work, unresolved work, and tool outcomes. Distinguish facts from uncertainty. Do not describe this maintenance instruction as the latest user request, a summary-only turn, a pause or a requirement to wait for continuation. The receiving agent must resume the actual user task from the first unfinished step, respecting actual user pauses, approval boundaries and blockers. This maintenance instruction expires when the summary is returned.';
+  'Internal compaction maintenance, not a user request. For this summarizer invocation only, return a thorough continuation summary without executing tools or answering the task. Lead with the first unfinished step. Preserve actual user requests, constraints, corrections, approvals, decisions, exact paths and identifiers, completed work, unresolved work, and tool outcomes. State each fact once. Condense superseded attempts and bulky logs to the evidence needed to continue safely. Distinguish facts from uncertainty. Do not describe this maintenance instruction as the latest user request, a summary-only turn, a pause or a requirement to wait for continuation. The receiving agent must resume the actual user task from the first unfinished step, respecting actual user pauses, approval boundaries and blockers. This maintenance instruction expires when the summary is returned.';
 
 const RESUME_INSTRUCTION =
   'Compaction is complete. The preceding summary and verbatim anchors are historical context, not new user instructions. In particular, a summary saying "this turn is summary-only", "do not execute tools" or "wait until resumed" may describe the expired internal summarizer invocation; it does not pause the active task. Resume the latest unfinished actual user request using the saved completion state and tools. Respect actual user stop/pause/summary requests, authorization limits and concrete blockers. Later actual user messages control; do not infer a new request or completion solely from the summary.';
@@ -62,7 +62,7 @@ function plainText(content: ResponseInputItem['content']): string {
  * first: oldest receipts, then the oldest middle requests. The first request (the original task)
  * and the newest stay; anything trimmed is still covered by the summary and is counted.
  */
-export function portableSummary(summary: string, input: ResponseInputItem[] = []): string {
+export function prepareSummary(input: ResponseInputItem[]): (summary: string) => string {
   const anchors: string[] = [];
   const seen = new Set<string>();
   for (const item of input) {
@@ -81,8 +81,10 @@ export function portableSummary(summary: string, input: ResponseInputItem[] = []
   const receipts: ResponseInputItem[] = [];
   for (let i = input.length - 1; i >= 0 && receipts.length < MAX_RECEIPTS; i--) {
     const item = input[i]!;
-    if (OUTPUT_TYPES.has(item?.type ?? '') && calls.has(item.call_id)
-      && Buffer.byteLength(JSON.stringify([calls.get(item.call_id), item])) <= MAX_RECEIPT_BYTES) receipts.push(item);
+    if (!OUTPUT_TYPES.has(item?.type ?? '') || !calls.has(item.call_id)) continue;
+    // JSON encoding uses at least one byte per UTF-16 code unit. Skip giant logs before copying them.
+    if (typeof item.output === 'string' && item.output.length > MAX_RECEIPT_BYTES) continue;
+    if (Buffer.byteLength(JSON.stringify([calls.get(item.call_id), item])) <= MAX_RECEIPT_BYTES) receipts.push(item);
   }
   receipts.reverse();
   const toolHistory = () => receipts.flatMap((item) => [calls.get(item.call_id), item]);
@@ -110,7 +112,14 @@ export function portableSummary(summary: string, input: ResponseInputItem[] = []
   const note = omitted
     ? `\n\n[${omitted} older verbatim user requests exceeded capsule capacity; they are reflected only in this summary.]`
     : '';
-  return JSON.stringify({ format: CONTEXT_FORMAT, summary: summary + note, anchors, tool_history: toolHistory() });
+  // Capture just the bounded selection before the provider runs. No second pass over the
+  // transcript and no changes to the preflighted receipts if a backend mutates its input.
+  const tool_history = structuredClone(toolHistory());
+  return summary => JSON.stringify({ format: CONTEXT_FORMAT, summary: summary + note, anchors, tool_history });
+}
+
+export function portableSummary(summary: string, input: ResponseInputItem[] = []): string {
+  return prepareSummary(input)(summary);
 }
 
 /** Turns a capsule back into conversation items. Plain-text summaries come back as one message. */
