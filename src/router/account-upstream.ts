@@ -65,7 +65,7 @@ const FAST_HEADER = 'x-codex-fast';
 export function standardPrimaryFetch(upstream: UpstreamFetch): UpstreamFetch {
   return async (url, init) => {
     const target = new URL(url);
-    if (target.origin !== 'https://chatgpt.com' || !/^\/backend-api\/codex\/responses(?:\/|$)/.test(target.pathname) || typeof init.body !== 'string') return upstream(url, init);
+    if (target.origin !== 'https://chatgpt.com' || !/^\/backend-api\/codex\/responses(?:\/|$)/.test(target.pathname)) return upstream(url, init);
     const body = requestJson(init);
     if (!record(body) || typeof body.model !== 'string' || !MODEL_SLUG.test(body.model)) return upstream(url, init);
     // Fast is opt-in per client and model: the desktop catalog never offers it, so native Codex

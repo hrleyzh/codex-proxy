@@ -5,10 +5,13 @@ import { logSafe } from '../log';
 import type { ResponsesBody, StreamEvent } from '../protocol/types';
 import { reconnectTransport, retryDelayMs, sleep, transportError } from '../transport';
 import { inspectCapacity, isCapacityResponse, recoverCapacity } from './capacity';
+import { requestOptions, socketRequest } from './json-request';
 
 export const UPSTREAM_URL = 'https://chatgpt.com/backend-api/codex';
 
 export type UpstreamFetch = (url: string, init: RequestInit) => Promise<Response>;
+// Only the native socket path owns an already parsed, immutable history for this attempt.
+type Destination = UpstreamFetch | { socket: UpstreamFetch };
 
 /**
  * An upstream HTTP failure that keeps OpenAI's status, so Codex applies its own retry policy:
@@ -156,22 +159,26 @@ export { retryDelayMs } from '../transport';
 /**
  * Native Codex retries 5xx responses and dropped connections 4 times with a 200ms doubling backoff
  * (429 is never retried at this layer). Matching it means a transient 5xx (such as 507) or a reset
- * socket never surfaces as a failed turn or compaction. The body is a string, so resending it is
- * safe, and nothing has reached Codex before the status is known.
+ * socket never surfaces as a failed turn or compaction. Retries reuse the request before any output reaches Codex.
  */
 export async function postJson(
-  upstreamFetch: UpstreamFetch,
+  destination: Destination,
   path: string,
   headers: Headers,
   body: ResponsesBody,
   signal: AbortSignal,
   progress?: () => void,
 ): Promise<Response> {
-  const init: RequestInit = { method: 'POST', headers, body: JSON.stringify(withoutItemIds(body)), redirect: 'error' };
+  const request = withoutItemIds(body);
+  const options = { method: 'POST', headers, redirect: 'error' } as const;
+  const upstreamFetch = typeof destination === 'function' ? destination : destination.socket;
+  const init = typeof destination === 'function'
+    ? { ...options, body: JSON.stringify(request) }
+    : socketRequest(options, request);
   const retries = nonNegativeInt('UPSTREAM_5XX_RETRIES', 4);
   const baseDelayMs = nonNegativeInt('UPSTREAM_RETRY_BASE_MS', 200);
   return recoverCapacity(async signal => {
-    const attemptInit = { ...init, signal };
+    const attemptInit = requestOptions(init, { signal });
     for (let attempt = 0; ; attempt++) {
       let response: Response;
       try { response = await upstreamFetch(UPSTREAM_URL + path, attemptInit); }
@@ -203,7 +210,7 @@ export async function postJson(
  * (`localResponse` is the other half).
  */
 export function connectUpstream(
-  upstreamFetch: UpstreamFetch,
+  destination: Destination,
   path: string,
   headers: Headers,
   body: ResponsesBody,
@@ -212,7 +219,7 @@ export function connectUpstream(
   onRetry?: (attempt: number, delayMs: number) => void,
 ): Promise<Response> {
   return reconnectTransport(
-    () => { idle.touch(); return postJson(upstreamFetch, path, headers, body, idle.signal, idle.touch); },
+    () => { idle.touch(); return postJson(destination, path, headers, body, idle.signal, idle.touch); },
     cancel,
     { onRetry: (attempt, delayMs) => { logSafe('upstream-offline-retry', { path, attempt, delay_ms: delayMs }); onRetry?.(attempt, delayMs); } },
   );

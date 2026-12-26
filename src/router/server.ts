@@ -695,7 +695,7 @@ export function startRouter(options: RouterOptions) {
     // An outage before OpenAI answers keeps the turn pending with progress frames (the socket is
     // already open, so nothing about the status line is lost); a real HTTP status still arrives below.
     const queued = failover?.tracked(body) ? { ...responseObject(body, EMPTY_OUTPUT), status: 'in_progress' } : undefined;
-    const fetchUpstream = session ? withPolicy(session.transport(previous, queued?.id)) : upstreamFetch;
+    const fetchUpstream = session ? { socket: withPolicy(session.transport(previous, queued?.id)) } : upstreamFetch;
     let stop: (() => void) | undefined;
     if (queued) {
       idle.done();
