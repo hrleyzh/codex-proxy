@@ -251,15 +251,22 @@ export function startRouter(options: RouterOptions) {
     ...accountOptions.flatMap(account => (account.models ?? primaryBridgeModels).map(model => `${account.prefix}-${model}`)),
   ];
 
+  // These native request IDs change between chats but do not select the model catalog.
+  // Keep all other headers, including account, feature and routing context, in both keys.
+  const requestIds = new Set(['session-id', 'thread-id', 'x-client-request-id', 'x-codex-window-id']);
+
   /** A bridge that reads OpenAI ciphertext with the caller's own credentials. */
   const bridgeFor = (headers: Headers): CompactionBridge | undefined => {
     if (!codec || !stateDir) return undefined;
     const forwarded = jsonHeaders(headers, { stripCodexMetadata: true });
     // Only identical effective request contexts share a flight; keep credentials out of its key.
-    const scope = sha256(JSON.stringify(Array.from(forwarded.entries()).sort(([a], [b]) => a.localeCompare(b))));
+    const entries = Array.from(forwarded.entries()).sort(([a], [b]) => a.localeCompare(b));
+    const scope = sha256(JSON.stringify(entries));
+    const catalog = entries.filter(([name]) => !requestIds.has(name));
+    const catalogScope = catalog.length === entries.length ? scope : sha256(JSON.stringify(catalog));
     const call = (body: ResponsesBody, signal?: AbortSignal) =>
       postJson(upstreamFetch, '/responses', forwarded, body, signal ? AbortSignal.any([signal, AbortSignal.timeout(BRIDGE_TIMEOUT_MS)]) : AbortSignal.timeout(BRIDGE_TIMEOUT_MS));
-    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, jobs: bridgeFlights, refusals: bridgeRefusals, unavailable: unavailableBridgeModels });
+    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, catalogScope, jobs: bridgeFlights, refusals: bridgeRefusals, unavailable: unavailableBridgeModels });
   };
 
   /** Validates routing, expands history and makes GPT-only content readable for the target model. */
