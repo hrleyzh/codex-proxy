@@ -5,7 +5,7 @@ import { isRecord, type JsonRecord } from '../json';
 type Block = { kind: string; role: 'user' | 'assistant'; hash: bigint };
 type Snapshot = {
   account: symbol; started: number; input: number; model: unknown;
-  tools: bigint; system: bigint; settings: bigint; blocks: Block[];
+  tools: bigint; system: bigint; settings: bigint; blocks: Block[]; checkpoint?: number;
 };
 const fingerprint = (value: unknown) => Bun.hash.xxHash64(JSON.stringify(value) ?? '');
 const kinds = new Set(['text', 'image', 'tool_use', 'tool_result', 'thinking', 'redacted_thinking']);
@@ -13,17 +13,20 @@ const kinds = new Set(['text', 'image', 'tool_use', 'tool_result', 'thinking', '
 function describe(body: JsonRecord, account: symbol, started: number, input: number): Snapshot | undefined {
   if (!Array.isArray(body.messages)) return;
   const blocks: Block[] = [];
+  let firstMarker: number | undefined;
   for (const turn of body.messages) {
     if (!isRecord(turn) || (turn.role !== 'user' && turn.role !== 'assistant') || !Array.isArray(turn.content)) return;
     for (const part of turn.content) {
       if (!isRecord(part) || blocks.length >= 4096) return;
       // The final cache marker moves forward as new turns arrive. It is not prompt content.
-      const { cache_control: _marker, ...content } = part;
+      const { cache_control, ...content } = part;
+      if (cache_control) firstMarker ??= blocks.length + 1;
       const kind = typeof part.type === 'string' && kinds.has(part.type) ? part.type : 'other';
       blocks.push({ kind, role: turn.role, hash: fingerprint(content) });
     }
   }
   return { account, started, input, model: body.model, blocks,
+    checkpoint: firstMarker === blocks.length ? undefined : firstMarker,
     tools: fingerprint(body.tools), system: fingerprint(body.system),
     settings: fingerprint([body.tool_choice, body.thinking, body.output_config, body.speed]) };
 }
@@ -66,8 +69,11 @@ export class ClaudeCacheTrace {
       this.forget(this.recent.keys().next().value!);
     this.blockCount += current.blocks.length;
     this.recent.set(id, current);
-    if (!previous) return { prefix: 'first' };
-    return { ...compare(previous, current), previous_input: previous.input, gap_ms: Math.round(started - previous.started),
+    const marker = current.checkpoint ? { checkpoint_blocks: current.checkpoint } : {};
+    if (!previous) return { prefix: 'first', ...marker };
+    return { ...compare(previous, current), ...marker,
+      ...(current.checkpoint ? { same_checkpoint: current.checkpoint === previous.checkpoint } : {}),
+      previous_input: previous.input, gap_ms: Math.round(started - previous.started),
       account_changed: previous.account !== current.account, settings_changed: previous.settings !== current.settings };
   }
 }

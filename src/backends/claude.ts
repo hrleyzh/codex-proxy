@@ -263,6 +263,25 @@ function toolChoice(choice: unknown, keyFor: (name: string) => string): JsonReco
 
 const cached = (block: JsonRecord | undefined) => { if (block && block.type !== 'thinking' && block.type !== 'redacted_thinking') block.cache_control = { type: 'ephemeral' }; };
 
+// Use the fourth breakpoint for a stable prefix in long conversations. The last
+// breakpoint alone cannot reuse it when later history changes. Count only user
+// blocks so replaying assistant thinking never shifts the target, and move in
+// chunks so small appends keep hitting exactly the same boundary.
+function cacheHistoryPrefix(messages: Turn[]): void {
+  const chunk = 16;
+  const count = messages.reduce((n, turn) => n + (turn.role === 'user' ? turn.content.length : 0), 0);
+  let remaining = Math.floor(count / (2 * chunk)) * chunk;
+  if (!remaining) return;
+  for (const turn of messages) {
+    if (turn.role !== 'user') continue;
+    if (remaining <= turn.content.length) {
+      cached(turn.content[remaining - 1]);
+      return;
+    }
+    remaining -= turn.content.length;
+  }
+}
+
 async function claudeRequest(request: ResponsesRequest, replay?: ThinkingReplay, signal?: AbortSignal): Promise<{ body: JsonRecord; byKey: Map<string, ToolDescriptor> }> {
   const { definitions, byKey } = functionTools(toolDescriptors(requestTools(request)));
   const keyFor = keyLookup(byKey);
@@ -276,6 +295,7 @@ async function claudeRequest(request: ResponsesRequest, replay?: ThinkingReplay,
   // Cache breakpoints at the end of the tools, the system prompt and the newest turn: each turn reads the
   // conversation the previous one wrote.
   cached(tools.at(-1)); cached(system.at(-1)); cached(messages.at(-1)?.content.at(-1));
+  cacheHistoryPrefix(messages);
   // Current Claude models refuse a forced tool_choice, so a forced search is an instruction, checked after the turn.
   if (webSearch === 'forced') system.push({ type: 'text', text: 'Before answering, search the web with the web_search tool and base the answer on the pages it returns.' });
   let choice = tools.length ? toolChoice(request.tool_choice, keyFor) : undefined;
