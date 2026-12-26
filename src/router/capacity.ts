@@ -121,7 +121,7 @@ export async function recoverCapacity(open: (signal: AbortSignal) => Promise<Res
   // each read/open/wait below races our own cancellation so no further retry can start.
   const live = AbortSignal.any([signal, cancel.signal]);
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  let parser: SseParser;
+  let parser: SseParser | undefined;
   let prefix: Uint8Array[] = [], bytes = 0, committed = false, overloaded: StreamEvent | undefined;
   let recovering = false;
   let events: StreamEvent[] = [];
@@ -165,6 +165,14 @@ export async function recoverCapacity(open: (signal: AbortSignal) => Promise<Res
           } else if (reader) {
             const next = await abortable(reader.read(), live);
             if (!next.done) progress?.();
+            // Once output commits the first attempt, retries are impossible. Pass
+            // subsequent bytes directly to the bounded SSE consumer. A recovered
+            // stream still needs parsing to keep its logical id and sequence.
+            if (!parser) {
+              if (next.done) { release(); out.close(); }
+              else out.enqueue(next.value);
+              return;
+            }
             if (next.done) parser.finish();
             else parser.feed(next.value);
             if (overloaded) retryHeaders = eventHeaders(overloaded, response);
@@ -174,6 +182,7 @@ export async function recoverCapacity(open: (signal: AbortSignal) => Promise<Res
               if (committed || bytes >= 1024 * 1024 || next.done) {
                 if (prefix.length || events.length) out.enqueue(flush());
                 prefix = []; events = []; bytes = 0; committed = true;
+                if (!recovering) parser = undefined;
                 if (next.done) { release(); out.close(); }
                 return;
               }
