@@ -1,15 +1,20 @@
 // Full-history replay for native previous_response_id continuations.
+import { logSafe } from '../log';
+import { HISTORY_CALL_TYPES } from '../protocol/native-tools';
 import type { OutputItem, ResponseInputItem, ResponseObject, ResponsesBody } from '../protocol/types';
 
 const TTL_MS = 12 * 60 * 60 * 1000;
 const MAX_ENTRIES = 512;
+const TOOL_PRIORITY_MS = 60 * 60 * 1000;
+// Limit the search for a substitute to the oldest quarter of the default cache.
+const EVICTION_SCAN = MAX_ENTRIES / 4;
 const MAX_BYTES = 512 * 1024 * 1024;
 
 export class HistoryMiss extends Error {
   constructor(message = 'Previous response expired; retry with full conversation history') { super(message); this.name = 'HistoryMiss'; }
 }
 type Payload = { bytes: number; refs: number };
-type Entry = { input: ResponseInputItem[]; output: OutputItem[]; payloads: Set<object>; bytes: number; until: number };
+type Entry = { input: ResponseInputItem[]; output: OutputItem[]; payloads: Set<object>; bytes: number; created: number; spared?: boolean };
 export type HistoryOptions = { maxBytes?: number; maxEntries?: number; ttlMs?: number; sweepMs?: number; now?: () => number };
 
 export class HistoryCache {
@@ -51,7 +56,7 @@ export class HistoryCache {
     const old = this.entries.get(response.id);
     if (old) this.release(old);
     this.entries.delete(response.id);
-    this.entries.set(response.id, { input, output, payloads, bytes, until: this.now() + (this.options.ttlMs ?? TTL_MS) });
+    this.entries.set(response.id, { input, output, payloads, bytes, created: this.now() });
     this.bytes += bytes; this.evict();
   }
   private freeze(value: object): void {
@@ -76,15 +81,36 @@ export class HistoryCache {
     this.evict();
     const previous = this.entries.get(body.previous_response_id);
     if (!previous) throw new HistoryMiss();
+    if (previous.spared) {
+      previous.spared = false;
+      logSafe('history-priority-hit', { age_ms: this.now() - previous.created });
+    }
     const latest: ResponseInputItem[] = Array.isArray(body.input) ? body.input : [{ role: 'user', content: body.input }];
     const { previous_response_id: _previous, ...rest } = body;
     return { ...rest, input: [...previous.input, ...(previous.output as ResponseInputItem[]), ...latest] };
   }
   private evict(): void {
     const now = this.now();
+    const expiresBefore = now - (this.options.ttlMs ?? TTL_MS);
     for (const [id, entry] of this.entries) {
-      if (entry.until > now && this.bytes <= (this.options.maxBytes ?? MAX_BYTES) && this.entries.size <= (this.options.maxEntries ?? MAX_ENTRIES)) continue;
+      if (entry.created > expiresBefore && this.bytes <= (this.options.maxBytes ?? MAX_BYTES)) continue;
       this.entries.delete(id); this.release(entry);
     }
+    // Only count pressure gets a preference. A tool may still be running in another
+    // chat. Once a continuation retains the call, its shared object has multiple owners.
+    if (!this.entries.size || this.entries.size <= (this.options.maxEntries ?? MAX_ENTRIES)) return;
+    const oldest = this.entries.keys().next().value!;
+    let victim = oldest;
+    let remaining = Math.min(EVICTION_SCAN, this.entries.size - 1);
+    for (const [id, entry] of this.entries) {
+      if (remaining-- <= 0) break; // Never sacrifice the newest response to save an older one.
+      const waiting = now - entry.created < TOOL_PRIORITY_MS && entry.output.some(
+        item => HISTORY_CALL_TYPES.has(item.type) && item.execution !== 'server' && this.payloads.get(item)?.refs === 1,
+      );
+      if (!waiting) { victim = id; break; }
+    }
+    if (victim !== oldest) this.entries.get(oldest)!.spared = true;
+    this.release(this.entries.get(victim)!);
+    this.entries.delete(victim);
   }
 }
