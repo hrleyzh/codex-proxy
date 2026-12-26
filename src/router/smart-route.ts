@@ -310,7 +310,8 @@ export class SmartRouter {
     if (held && now - held.at < this.config.policy.idleRepickSec) {
       const current = ranked.scores.find(s => s.slug === held.slug);
       const best = ranked.scores.find(s => s.slug === ranked.pick);
-      if (current?.usable && best && best.score <= current.score * this.config.policy.switchRatio) slug = held.slug;
+      // A warm paid account cannot outrank included or prepaid capacity. Their scores use different units.
+      if (current?.usable && best && current.paid === best.paid && best.score <= current.score * this.config.policy.switchRatio) slug = held.slug;
     }
     if (key) {
       this.sticky.delete(key);

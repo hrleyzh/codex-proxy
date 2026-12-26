@@ -123,14 +123,20 @@ export type ClaudeAccountOptions = {
  * so a tool loop keeps its train of thought. Anthropic accepts the history without it (another model's
  * calls, or after a restart), so a miss only costs continuity.
  */
-class ThinkingReplay {
+export class ThinkingReplay {
   private readonly byCall = new Map<string, JsonRecord[]>();
   remember(callId: string, blocks: JsonRecord[]): void {
     this.byCall.delete(callId);
     this.byCall.set(callId, blocks);
     while (this.byCall.size > 512) this.byCall.delete(this.byCall.keys().next().value!);
   }
-  get(callId: unknown): JsonRecord[] | undefined { return typeof callId === 'string' ? this.byCall.get(callId) : undefined; }
+  get(callId: unknown): JsonRecord[] | undefined {
+    if (typeof callId !== 'string') return undefined;
+    const blocks = this.byCall.get(callId);
+    // Dropping an early block changes the prefix on every later turn of an active chat.
+    if (blocks) this.remember(callId, blocks);
+    return blocks;
+  }
 }
 
 const TEXT_PARTS = new Set(['input_text', 'output_text', 'text']);
@@ -587,7 +593,7 @@ export class ClaudeAccount {
     // The prompt the model held is uncached input plus cache writes and reads; Codex compacts on this number.
     const inputTokens = count('input_tokens') + count('cache_creation_input_tokens') + count('cache_read_input_tokens');
     const outputTokens = count('output_tokens');
-    logSafe('claude-turn', { model: String(body.model), ...(webSearches.length ? { web_searches: webSearches.length } : {}), speed: typeof usage.speed === 'string' ? usage.speed : 'unknown', ms: Math.round(performance.now() - started), first_text_ms: firstTextMs === undefined ? null : Math.round(firstTextMs), first_useful_ms: firstUsefulMs === undefined ? null : Math.round(firstUsefulMs), calls: toolCalls.length, input_tokens: inputTokens, cached_tokens: count('cache_read_input_tokens'), stop });
+    logSafe('claude-turn', { model: String(body.model), ...(webSearches.length ? { web_searches: webSearches.length } : {}), speed: typeof usage.speed === 'string' ? usage.speed : 'unknown', ms: Math.round(performance.now() - started), first_text_ms: firstTextMs === undefined ? null : Math.round(firstTextMs), first_useful_ms: firstUsefulMs === undefined ? null : Math.round(firstUsefulMs), calls: toolCalls.length, input_tokens: inputTokens, cached_tokens: count('cache_read_input_tokens'), cache_write_tokens: count('cache_creation_input_tokens'), stop });
     const status: Pick<ProxyOutput, 'status' | 'incompleteReason' | 'error'> = stop === 'model_context_window_exceeded'
       ? { status: 'failed', error: { code: 'context_length_exceeded', message: 'Claude reached its context window; compact the conversation to continue.' } }
       : stop === 'max_tokens' || stop === 'refusal' ? { status: 'incomplete', incompleteReason: stop === 'refusal' ? 'content_filter' : 'max_output_tokens' } : {};

@@ -100,6 +100,9 @@ function extractAgentMessage(raw: string): string | { reason: string } {
   return message;
 }
 
+const MODEL_MISS_TTL_MS = 60_000;
+const MAX_MODEL_MISSES = 256;
+
 type UpstreamCall = (body: ResponsesBody, signal?: AbortSignal) => Promise<Response>;
 export type BridgeRefusal = { error: UpstreamStatusError; until: number };
 export type BridgeFlight = { promise: Promise<string>; controller: AbortController; users: number; done: boolean };
@@ -111,7 +114,7 @@ export class CompactionBridge {
     private readonly dir: string,
     private readonly fetchUpstream: UpstreamCall,
     private readonly models: readonly string[] = DEFAULT_BRIDGE_MODELS,
-    private readonly flights: { scope: string; jobs: Map<string, BridgeFlight>; refusals?: Map<string, BridgeRefusal> } = { scope: '', jobs: new Map(), refusals: new Map() },
+    private readonly flights: { scope: string; jobs: Map<string, BridgeFlight>; refusals?: Map<string, BridgeRefusal>; unavailable?: Map<string, number> } = { scope: '', jobs: new Map(), refusals: new Map() },
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
@@ -163,15 +166,21 @@ export class CompactionBridge {
     if (remembered) refusals?.delete(refusalKey);
 
     // Ciphertext is readable only by the OpenAI account that wrote it: a helper on a work account
-    // writes messages its personal-account parent cannot read. Try every GPT account in order.
-    let lastStatus = 0;
-    let lastError: unknown;
-    let refusal: UpstreamStatusError | undefined;
+    // writes messages its personal-account parent cannot read. Keep every GPT account available as a fallback.
+    // Report failures in configured order even when a recent catalog miss was tried last.
+    const statuses: number[] = [];
+    const failures: UpstreamStatusError[] = [];
+    const denied: UpstreamStatusError[] = [];
     // A stream that broke mid-read is transient: retrying the turn may succeed, so it outranks a refusal.
     let dropped: Error | undefined;
-    // The first classified status (the caller's own account goes first) outranks later accounts' failures.
-    const note = (error: unknown) => { if (!(lastError instanceof UpstreamStatusError)) lastError = error; };
-    for (const model of this.models) {
+    // Defer only explicit catalog misses in this request scope. Still try every model if needed.
+    const unavailable = this.flights.unavailable;
+    const now = Date.now();
+    const keyFor = (model: string) => `${this.flights.scope}:${model}`;
+    const deferred = (model: string) => Number((unavailable?.get(keyFor(model)) ?? 0) > now);
+    const models = unavailable?.size ? [...this.models].sort((a, b) => deferred(a) - deferred(b)) : this.models;
+    for (const model of models) {
+      const index = this.models.indexOf(model);
       signal.throwIfAborted();
       let response: Response;
       try {
@@ -194,20 +203,26 @@ export class CompactionBridge {
         log.warn('bridge-upstream-error', { model, error: error instanceof Error ? error.name : 'unknown' });
         const transport = transportError(error);
         if (transport) dropped ??= transport;
-        else note(error);
+        else if (error instanceof UpstreamStatusError) failures[index] = error;
         continue;
       }
-      lastStatus = response.status;
+      statuses[index] = response.status;
       if (!response.ok) {
         const { detail, fields } = await upstreamFailure(response);
+        if (unavailable && response.status === 400 && fields.code === 'model_not_found') {
+          unavailable.delete(keyFor(model));
+          if (unavailable.size >= MAX_MODEL_MISSES) unavailable.delete(unavailable.keys().next().value!);
+          unavailable.set(keyFor(model), Date.now() + MODEL_MISS_TTL_MS);
+        }
         log.warn('bridge-upstream', { model, status: response.status, code: fields.code, type: fields.type });
         const failure = new UpstreamStatusError(`OpenAI history restoration failed${detail ? `: ${detail}` : ''}`, response.status, fields);
-        if (isRestorationRefusal(failure)) refusal ??= failure;
-        else if (response.status === 401 || response.status === 403 || response.status === 429) note(new UpstreamStatusError('OpenAI history restoration unavailable', response.status, fields));
-        else if (response.status >= 500) note(failure);
+        if (isRestorationRefusal(failure)) denied[index] = failure;
+        else if (response.status === 401 || response.status === 403 || response.status === 429) failures[index] = new UpstreamStatusError('OpenAI history restoration unavailable', response.status, fields);
+        else if (response.status >= 500) failures[index] = failure;
         continue;
       }
 
+      unavailable?.delete(keyFor(model));
       let text = '';
       let terminal: StreamEvent | undefined;
       try {
@@ -225,8 +240,8 @@ export class CompactionBridge {
       if (!terminal || terminal.type !== 'response.completed' || !isRecord(terminal.response) || terminal.response.status !== 'completed') {
         const failure = upstreamStreamFailure(terminal ?? { type: 'error' }, 'history restoration');
         log.warn('bridge-upstream-failed', { model, status: failure.status, code: failure.fields.code, type: failure.fields.type });
-        if (isRestorationRefusal(failure)) refusal ??= failure;
-        else note(failure);
+        if (isRestorationRefusal(failure)) denied[index] = failure;
+        else failures[index] = failure;
         continue;
       }
       if (!text.trim()) continue;
@@ -245,8 +260,10 @@ export class CompactionBridge {
     }
 
     // The caller's own quota, auth or server error outranks a refusal: its account never got to try.
-    if (lastError instanceof UpstreamStatusError) throw lastError;
+    const firstError = failures.find(Boolean);
+    if (firstError) throw firstError;
     if (dropped) throw dropped;
+    const refusal = denied.find(Boolean);
     if (refusal) {
       // Every account was tried. Asking again soon gets the same answer, so remember it briefly (memory only, per credential scope).
       if (refusals) {
@@ -257,6 +274,7 @@ export class CompactionBridge {
       }
       throw refusal;
     }
+    const lastStatus = statuses.at(-1) ?? 0;
     if (agentItem) {
       throw new BackendError(
         `Encrypted GPT helper task could not be restored (HTTP ${lastStatus}); no task was sent to the subscription model`,
