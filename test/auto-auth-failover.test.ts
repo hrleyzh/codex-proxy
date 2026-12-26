@@ -27,7 +27,7 @@ async function setup(heartbeatMs?: number) {
   }]))));
   const poller = new UsagePoller({}, dir);
   const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { [AUTO]: candidates } }, () => poller.snapshots());
-  const routing = { router, authFailed: (id: string) => poller.markAuthFailure(id), refreshUsage: undefined as (() => Promise<void>) | undefined };
+  const routing = { router, authFailed: (id: string) => poller.markAuthFailure(id), refreshUsage: undefined as ((accounts: string[]) => Promise<void>) | undefined };
   const app = await fixtureRouter({ autoRouting: routing, heartbeatMs });
   return { app, providers, rows, candidates, poller, routing, async close() {
     await app.close();
@@ -297,7 +297,8 @@ for (const transport of ['http', 'sse', 'ws'] as const) test(`${transport}: comp
   try {
     for (const candidate of f.candidates) for (let n = 0; n < 50; n++) f.routing.router.reserve(candidate.slug)();
     let refreshes = 0;
-    f.routing.refreshUsage = async () => {
+    f.routing.refreshUsage = async accounts => {
+      expect(accounts).toEqual(f.candidates.map(c => c.usage));
       refreshes++;
       for (const snapshot of Object.values(f.poller.snapshots())) snapshot!.updatedAt = Date.now() / 1000 + 1;
     };
@@ -328,6 +329,64 @@ test('cancelled reservation wait never dispatches, and a fresh poll cannot erase
     expect(f.routing.router.resolve(AUTO).scores.every(s => !s.usable)).toBe(true);
     expect(f.providers.map(p => p.messages().length)).toEqual([0, 0]);
   } finally { await f.close(); }
+});
+
+test('route refreshes skip unrelated rate-limited accounts and preserve their next admission check', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-route-'));
+  const reads: string[] = [], probes: string[] = [];
+  const poller = new UsagePoller({
+    current: { kind: 'claude', configDir: 'current' },
+    other: { kind: 'claude', configDir: 'other', routerSnapshot: 'other.json' },
+  }, dir, 60_000, {
+    readClaudeUsage: async id => {
+      reads.push(id);
+      if (id === 'other') throw new UsageLookupError(429, '300');
+      return { seven_day: { utilization: 20 } };
+    },
+    probeClaudeLimits: async id => { probes.push(id); },
+  });
+  try {
+    await poller.ensureFresh(['current', 'current']);
+    await poller.refreshForAdmission(['current', 'current']);
+    expect(reads).toEqual(['current', 'current']);
+    expect(probes).toEqual([]);
+    await poller.refreshForAdmission(['current', 'other']);
+    expect(reads).toEqual(['current', 'current', 'other']);
+    expect(probes).toEqual(['other']);
+    expect(poller.snapshots().current?.windows[0]?.used).toBe(0.2);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('cold and waiting routes finish independently while a scheduled check covers all accounts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-overlap-'));
+  const reads: string[] = [];
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const poller = new UsagePoller({
+    fast: { kind: 'claude', configDir: 'fast' },
+    slow: { kind: 'claude', configDir: 'slow' },
+  }, dir, 60_000, {
+    readClaudeUsage: async id => {
+      reads.push(id);
+      if (id === 'slow') await gate;
+      return { seven_day: { utilization: 30 } };
+    },
+  });
+  const scheduled = poller.poll();
+  try {
+    let waiting = true;
+    const both = poller.refreshForAdmission(['fast', 'slow']).then(() => { waiting = false; });
+    await Promise.all([poller.ensureFresh(['fast']), poller.refreshForAdmission(['fast'])]);
+    expect(waiting).toBe(true);
+    expect(poller.snapshots().fast?.windows[0]?.used).toBe(0.3);
+    expect(poller.snapshots().slow).toBeUndefined();
+    finish();
+    await Promise.all([scheduled, both]);
+    expect(waiting).toBe(false);
+    expect(reads.sort()).toEqual(['fast', 'slow']);
+    const saved = new UsagePoller({}, dir).snapshots();
+    expect(Object.keys(saved).sort()).toEqual(['fast', 'slow']);
+  } finally { finish(); await scheduled; await rm(dir, { recursive: true, force: true }); }
 });
 
 test('many concurrent recovery reads share one provider poll', async () => {

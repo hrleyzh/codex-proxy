@@ -170,14 +170,16 @@ async function claudeToken(configDir: string): Promise<string | undefined> {
   catch { return undefined; }
 }
 
+type AccountRead = {
+  pending?: Promise<void>; admission: boolean; lastAttempt: number; lastAdmission: number;
+};
+
 export class UsagePoller {
   private polled: Record<string, UsageSnapshot> = {};
   private unhealthy: Record<string, { failedAt: number }> = {};
   private timer?: ReturnType<typeof setInterval>;
-  private polling?: Promise<void>;
-  private admissionPending = false;
-  private lastAttempt = 0;
-  private lastAdmissionRefresh = 0;
+  private readonly reads = new Map<string, AccountRead>();
+  private dirty = false;
   private failures = new Map<string, { count: number; retryAt: number }>();
   private probes = new Map<string, number>();
   private routerSnapshotCache = new Map<string, { mtimeMs: number; size: number; snapshot?: UsageSnapshot }>();
@@ -239,43 +241,55 @@ export class UsagePoller {
     catch { logSafe('account-health-save-failed'); }
   }
 
-  /** Cold-start missing usage awaits one poll; once snapshots exist, serve stale while refreshing in the background. */
-  async ensureFresh(): Promise<void> {
+  /** Only missing accounts on this route block dispatch. Serve stale while refreshing. */
+  async ensureFresh(accounts = Object.keys(this.sources)): Promise<void> {
     const now = Date.now() / 1000;
     const snapshots = this.snapshots();
-    const ids = Object.keys(this.sources);
-    if (ids.some(id => !snapshots[id])) {
-      if (this.polling) return this.polling;
-      if (now - this.lastAttempt >= 30) await this.poll();
-      return;
-    }
-    if (!this.polling && now - this.lastAttempt >= 30 && ids.some(id => now - snapshots[id]!.updatedAt >= 60)) {
-      void this.poll();
-    }
+    const due = accounts.filter(id => !snapshots[id] || now - snapshots[id]!.updatedAt >= 60);
+    if (!due.length) return;
+    const pending = this.refresh(due, 'routine');
+    if (due.some(id => !snapshots[id])) await pending;
   }
 
-  /** Reservation pressure needs a new provider observation, even inside the normal cache TTL.
-   * Coalesce callers and rate-limit retries when the provider is unavailable or work is active. */
-  async refreshForAdmission(): Promise<void> {
-    if (!this.polling) {
-      const now = Date.now() / 1000;
-      if (now - this.lastAdmissionRefresh < 5) return;
-      this.lastAdmissionRefresh = now;
-    }
-    this.admissionPending = true;
-    return this.poll();
+  refreshForAdmission(accounts = Object.keys(this.sources)): Promise<void> {
+    return this.refresh(accounts, 'admission');
   }
 
   poll(): Promise<void> {
-    if (this.polling) return this.polling;
-    const deferred: string[] = [];
-    return this.polling = this.pollOnce(deferred).finally(async () => {
-      // Admission may have joined while a different account was still polling.
+    return this.refresh(Object.keys(this.sources), 'scheduled');
+  }
+
+  /** Share work per account, including when a scheduled poll overlaps two routes.
+   * A reservation wait needs a fresh observation even if a routine check could reuse headers. */
+  private async refresh(accounts: string[], reason: 'routine' | 'scheduled' | 'admission'): Promise<void> {
+    const now = Date.now() / 1000;
+    const pending: Promise<void>[] = [];
+    for (const id of new Set(accounts)) {
+      if (!Object.hasOwn(this.sources, id)) continue;
+      const source = this.sources[id]!;
+      const state: AccountRead = this.reads.get(id) ?? { lastAttempt: -Infinity, lastAdmission: -Infinity, admission: false };
+      if (state.pending) {
+        if (reason === 'admission') state.admission = true;
+        pending.push(state.pending);
+        continue;
+      }
+      if (reason === 'routine' && now - state.lastAttempt < 30) continue;
+      if (reason === 'admission' && now - state.lastAdmission < 5) continue;
+      state.lastAttempt = now;
+      state.admission = reason === 'admission';
+      if (state.admission) state.lastAdmission = now;
+      this.reads.set(id, state);
+      state.pending = this.refreshAccount(id, source, state);
+      pending.push(state.pending);
+    }
+    if (!pending.length) return;
+    await Promise.all(pending);
+    if (this.dirty) {
       try {
-        if (this.admissionPending) await Promise.all(deferred.map(id => this.probe(id, this.sources[id]!)));
-        else for (const id of deferred) logSafe('usage-probe-reused', { account: id });
-      } finally { this.admissionPending = false; this.polling = undefined; }
-    });
+        writeFileSync(join(this.stateDir, 'usage-snapshots.json'), JSON.stringify(this.polled, null, 2));
+        this.dirty = false;
+      } catch {}
+    }
   }
 
   /** Only a recent inference reading from this account can replace another inference request.
@@ -291,74 +305,75 @@ export class UsagePoller {
       && typeof w.resets_at === 'number' && Number.isFinite(w.resets_at) && w.resets_at > now + 60);
   }
 
-  /** A rate-limited usage endpoint must not freeze an account on stale data: a one-token request
-   * returns the same unified limits in its headers (written to the account's router snapshot). */
-  private async probe(id: string, source: UsageSource, deferred?: string[]): Promise<void> {
-    if (source.kind !== 'claude' || !source.routerSnapshot || !this.options.probeClaudeLimits || this.unhealthy[id]) return;
-    const now = Date.now();
-    if (now - (this.probes.get(id) ?? 0) < 120_000) return;
-    if (deferred && !this.admissionPending && this.recentLimits(source.routerSnapshot, now / 1000)) {
-      deferred.push(id);
-      return;
-    }
-    this.probes.set(id, now);
-    try { const ok = await this.options.probeClaudeLimits(source.configDir); logSafe('usage-probe', { account: id, ok: ok !== false }); }
-    catch (error) { logSafe('usage-probe', { account: id, ok: false, authentication: error instanceof AccountAuthenticationError }); }
+  private async refreshAccount(id: string, source: UsageSource, state: AccountRead): Promise<void> {
+    try {
+      const fallback = await this.readUsage(id, source);
+      if (!fallback || source.kind !== 'claude' || !source.routerSnapshot || !this.options.probeClaudeLimits || this.unhealthy[id]) return;
+      // A one-token request can still supply limit headers when the usage endpoint is rate limited.
+      const now = Date.now();
+      if (now - (this.probes.get(id) ?? 0) < 120_000) return;
+      if (!state.admission && this.recentLimits(source.routerSnapshot, now / 1000)) {
+        logSafe('usage-probe-reused', { account: id });
+        return;
+      }
+      this.probes.set(id, now);
+      try { const ok = await this.options.probeClaudeLimits(source.configDir); logSafe('usage-probe', { account: id, ok: ok !== false }); }
+      catch (error) { logSafe('usage-probe', { account: id, ok: false, authentication: error instanceof AccountAuthenticationError }); }
+    } finally { state.pending = undefined; }
   }
 
-  private async pollOnce(deferred: string[]): Promise<void> {
+  /** True when the usage endpoint needs an inference-header fallback. */
+  private async readUsage(id: string, source: UsageSource): Promise<boolean> {
+    if ((this.failures.get(id)?.retryAt ?? 0) > Date.now()) return true;
     const now = Math.floor(Date.now() / 1000);
-    this.lastAttempt = now;
-    await Promise.all(Object.entries(this.sources).map(async ([id, source]) => {
-      if ((this.failures.get(id)?.retryAt ?? 0) > Date.now()) { await this.probe(id, source, deferred); return; }
-      const health = this.unhealthy[id];
-      try {
-        let snap: UsageSnapshot | undefined;
-        if (source.kind === 'unmetered') snap = unmeteredSnapshot(now);
-        else if (source.kind === 'codex') {
-          const options = { home: source.home, binary: source.binary, prefix: id };
-          let result = await codexRateLimits(options);
-          const creditId = resetCreditToUse(result, now);
-          if (creditId) {
-            try {
-              // The credit id is the idempotency key, so a retried poll can never spend a second credit.
-              const consumed = await nativeAccountRequest(options, 'account/rateLimitResetCredit/consume', { creditId, idempotencyKey: creditId });
-              const outcome = isRecord(consumed) && typeof consumed.outcome === 'string' ? consumed.outcome : 'unknown';
-              logSafe('reset-credit-used', { account: id, outcome });
-              appendFileSync(join(this.stateDir, 'reset-credits.jsonl'), JSON.stringify({ at: now, account: id, outcome }) + '\n');
-              result = await codexRateLimits(options);
-            } catch { logSafe('reset-credit-failed', { account: id }); }
-          }
-          snap = codexSnapshot(result, now);
+    const health = this.unhealthy[id];
+    try {
+      let snap: UsageSnapshot | undefined;
+      if (source.kind === 'unmetered') snap = unmeteredSnapshot(now);
+      else if (source.kind === 'codex') {
+        const options = { home: source.home, binary: source.binary, prefix: id };
+        let result = await codexRateLimits(options);
+        const creditId = resetCreditToUse(result, now);
+        if (creditId) {
+          try {
+            // The credit id is the idempotency key, so a retried poll can never spend a second credit.
+            const consumed = await nativeAccountRequest(options, 'account/rateLimitResetCredit/consume', { creditId, idempotencyKey: creditId });
+            const outcome = isRecord(consumed) && typeof consumed.outcome === 'string' ? consumed.outcome : 'unknown';
+            logSafe('reset-credit-used', { account: id, outcome });
+            appendFileSync(join(this.stateDir, 'reset-credits.jsonl'), JSON.stringify({ at: now, account: id, outcome }) + '\n');
+            result = await codexRateLimits(options);
+          } catch { logSafe('reset-credit-failed', { account: id }); }
         }
-        else {
-          if (this.options.readClaudeUsage) snap = claudeOauthSnapshot(await this.options.readClaudeUsage(source.configDir), now);
-          else {
-            const token = await claudeToken(source.configDir);
-            if (!token) throw accountAuthRequired('Claude login unavailable');
-            const res = await fetch('https://api.anthropic.com/api/oauth/usage', { headers: { authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20', 'user-agent': 'codex-subscription-proxy-usage/1.0' }, signal: AbortSignal.timeout(15_000) });
-            if (res.status === 401) { await res.body?.cancel(); throw accountAuthRequired('Claude login rejected'); }
-            if (!res.ok) { await res.body?.cancel(); throw new UsageLookupError(res.status, res.headers.get('retry-after')); }
-            snap = claudeOauthSnapshot(await res.json(), now);
-          }
-        }
-        if (!snap?.windows.length) throw new Error('Usage windows unavailable');
-        this.failures.delete(id);
-        this.polled[id] = this.polled[id] ? mergeUsageSnapshots(this.polled[id]!, snap) : snap;
-        if (health && this.unhealthy[id] === health) { delete this.unhealthy[id]; this.saveHealth(); logSafe('account-auth-recovered', { account: id }); this.notifyAuth(id, true); }
-        appendFileSync(join(this.stateDir, 'usage-history.jsonl'), JSON.stringify({ at: now, account: id, snapshot: snap }) + '\n');
-      } catch (error) {
-        if (error instanceof AccountAuthenticationError) this.markAuthFailure(id);
-        const count = (this.failures.get(id)?.count ?? 0) + 1;
-        // Admission callers share this per-account backoff. A storm of chats must not prolong a 429.
-        const delay = Math.max(Math.min(300_000, (error instanceof UsageLookupError && error.status === 429 ? 60_000 : 5000) * 2 ** Math.min(count - 1, 6)), error instanceof UsageLookupError ? error.retryAfterMs ?? 0 : 0);
-        this.failures.set(id, { count, retryAt: Date.now() + delay });
-        if (error instanceof UsageLookupError) await this.probe(id, source, deferred);
-        logSafe('usage-poll', { account: id, failed: true, status: error instanceof UsageLookupError ? error.status : undefined,
-          failure: error instanceof AccountAuthenticationError ? 'authentication' : error instanceof UsageLookupError ? 'http' : 'unavailable', retry_ms: delay, at: now });
+        snap = codexSnapshot(result, now);
       }
-    }));
-    try { writeFileSync(join(this.stateDir, 'usage-snapshots.json'), JSON.stringify(this.polled, null, 2)); } catch {}
+      else {
+        if (this.options.readClaudeUsage) snap = claudeOauthSnapshot(await this.options.readClaudeUsage(source.configDir), now);
+        else {
+          const token = await claudeToken(source.configDir);
+          if (!token) throw accountAuthRequired('Claude login unavailable');
+          const res = await fetch('https://api.anthropic.com/api/oauth/usage', { headers: { authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20', 'user-agent': 'codex-subscription-proxy-usage/1.0' }, signal: AbortSignal.timeout(15_000) });
+          if (res.status === 401) { await res.body?.cancel(); throw accountAuthRequired('Claude login rejected'); }
+          if (!res.ok) { await res.body?.cancel(); throw new UsageLookupError(res.status, res.headers.get('retry-after')); }
+          snap = claudeOauthSnapshot(await res.json(), now);
+        }
+      }
+      if (!snap?.windows.length) throw new Error('Usage windows unavailable');
+      this.failures.delete(id);
+      this.dirty = true;
+      this.polled[id] = this.polled[id] ? mergeUsageSnapshots(this.polled[id]!, snap) : snap;
+      if (health && this.unhealthy[id] === health) { delete this.unhealthy[id]; this.saveHealth(); logSafe('account-auth-recovered', { account: id }); this.notifyAuth(id, true); }
+      appendFileSync(join(this.stateDir, 'usage-history.jsonl'), JSON.stringify({ at: now, account: id, snapshot: snap }) + '\n');
+      return false;
+    } catch (error) {
+      if (error instanceof AccountAuthenticationError) this.markAuthFailure(id);
+      const count = (this.failures.get(id)?.count ?? 0) + 1;
+      // Admission callers share this per-account backoff. A storm of chats must not prolong a 429.
+      const delay = Math.max(Math.min(300_000, (error instanceof UsageLookupError && error.status === 429 ? 60_000 : 5000) * 2 ** Math.min(count - 1, 6)), error instanceof UsageLookupError ? error.retryAfterMs ?? 0 : 0);
+      this.failures.set(id, { count, retryAt: Date.now() + delay });
+      logSafe('usage-poll', { account: id, failed: true, status: error instanceof UsageLookupError ? error.status : undefined,
+        failure: error instanceof AccountAuthenticationError ? 'authentication' : error instanceof UsageLookupError ? 'http' : 'unavailable', retry_ms: delay, at: now });
+      return error instanceof UsageLookupError;
+    }
   }
 }
 
