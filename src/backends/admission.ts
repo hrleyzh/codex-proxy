@@ -11,9 +11,18 @@ export class Admission {
   private readonly queue: Waiter[] = [];
   constructor(private readonly provider: string, private readonly capacity: number, private readonly maxQueued = 64,
     private readonly now = () => performance.now()) {}
-  async acquire(signal?: AbortSignal, priority = 0): Promise<() => void> {
+
+  /** Speculative work can use a free slot but must never queue ahead of a generation. */
+  tryAcquire(signal?: AbortSignal): (() => void) | undefined {
     signal?.throwIfAborted();
-    if (this.active < this.capacity && !this.queue.length) { this.active++; return this.lease(); }
+    if (this.active >= this.capacity || this.queue.length) return;
+    this.active++;
+    return this.lease();
+  }
+
+  async acquire(signal?: AbortSignal, priority = 0): Promise<() => void> {
+    const release = this.tryAcquire(signal);
+    if (release) return release;
     if (this.queue.length >= this.maxQueued) throw new BackendError(`${this.provider} request queue is full; retry when other turns finish`, { code: 'server_is_overloaded' });
     return new Promise((resolve, reject) => {
       const waiter: Waiter = { priority, resolve, reject, signal, started: this.now(), abort: () => {

@@ -138,6 +138,40 @@ test('router forwards a no-generation warmup and retains the real upstream respo
   } finally { c.close(); await router.close(); remote.close(); }
 });
 
+test('a busy GPT slot acknowledges an empty warmup locally and sends the first real turn exactly once', async () => {
+  const before = process.env.GPT_MAX_ACTIVE;
+  process.env.GPT_MAX_ACTIVE = '1';
+  const held = Promise.withResolvers<() => void>();
+  const remote = upstream((peer, request, count) => {
+    if (count === 1) held.resolve(() => complete(peer, request, count));
+    else complete(peer, request, count);
+  });
+  const router = await fixtureRouter({ upstreamWebSocket: true, upstreamSocket: remote.socket, upstreamFetch: noHttp });
+  const active = await client(router), next = await client(router);
+  try {
+    const first = active.turn(body());
+    const release = await held.promise;
+    const warm = await next.turn(body([], { generate: false, store: false }));
+    const local = response(warm.terminal);
+    expect(local).toMatchObject({ status: 'completed', output: [], usage: { total_tokens: 0 } });
+    expect(remote.opens).toBe(1);
+    expect(remote.messages).toHaveLength(1);
+    const real = next.turn(body([user('next')], { previous_response_id: local.id }));
+    release();
+    await first;
+    const reply = await real;
+    expect(response(reply.terminal).id).toBe('upstream-2');
+    expect(remote.messages).toHaveLength(2);
+    expect(remote.messages[1]?.previous_response_id).toBeUndefined();
+    expect(remote.messages[1]?.input).toEqual([user('next')]);
+    await next.turn(body([user('more')], { previous_response_id: 'upstream-2' }));
+    expect(remote.messages[2]).toMatchObject({ previous_response_id: 'upstream-2', input: [user('more')] });
+  } finally {
+    if (before === undefined) delete process.env.GPT_MAX_ACTIVE; else process.env.GPT_MAX_ACTIVE = before;
+    active.close(); next.close(); await router.close(); remote.close();
+  }
+});
+
 test('router model changes reset connection-local continuation and send complete normalized history', async () => {
   const remote = upstream();
   const router = await fixtureRouter({ upstreamWebSocket: true, upstreamSocket: remote.socket, upstreamFetch: noHttp });

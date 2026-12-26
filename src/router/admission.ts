@@ -1,6 +1,9 @@
 import { Admission } from '../backends/admission';
 import { positiveInt } from '../env';
-import { requestJson } from './json-request';
+import { logSafe } from '../log';
+import { responseObject, streamResponse } from '../protocol/output';
+import { EMPTY_OUTPUT } from '../protocol/types';
+import { isSocketRequest, requestJson } from './json-request';
 import { cancelReader } from '../protocol/stream';
 import type { UpstreamFetch } from './upstream';
 
@@ -17,7 +20,21 @@ export function upstreamAdmission(): (transport: UpstreamFetch) => UpstreamFetch
     const input = body?.input;
     const continued = typeof body?.previous_response_id === 'string' || Array.isArray(input) && typeof input.at(-1)?.type === 'string' && String(input.at(-1).type).endsWith('_output');
     const signal = init.signal ?? undefined;
-    const release = await gate.acquire(signal, continued ? 1 : 0);
+    // An empty socket warmup has no history to retain. Under load use the same
+    // local acknowledgement as HTTP fallback. The first real turn sends its full
+    // input, since this ID cannot match a previous upstream response.
+    let release: () => void;
+    if (body?.generate === false && Array.isArray(input) && !input.length
+      && body.store !== true && body.background !== true && !continued && isSocketRequest(init)) {
+      const slot = gate.tryAcquire(signal);
+      if (!slot) {
+        logSafe('warmup-skipped', { reason: 'busy' });
+        return streamResponse(responseObject(body, EMPTY_OUTPUT));
+      }
+      release = slot;
+    } else {
+      release = await gate.acquire(signal, continued ? 1 : 0);
+    }
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const done = () => { signal?.removeEventListener('abort', abort); release(); };
     const abort = () => { done(); if (reader) void cancelReader(reader, signal?.reason); };
