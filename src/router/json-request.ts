@@ -13,6 +13,10 @@ export function socketRequest(options: Options, value: JsonRecord): RequestInit 
   return init;
 }
 
+export function isSocketRequest(init: RequestInit): boolean {
+  return pending.has(init);
+}
+
 type Parsed = { serialized: string; value: JsonRecord | undefined };
 const parsed = new WeakMap<RequestInit, Parsed>();
 
