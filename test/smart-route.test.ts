@@ -330,3 +330,24 @@ test('a Cursor monthly cap refusal holds until the next UTC month, other spend r
   expect(new CursorError("Cursor did not finish successfully (run status error: You've reached your monthly usage limit Increase your team's monthly per-user limit to continue using Cursor.)", false, true, dec19).resetsAt).toBe(Date.UTC(2027, 0, 1) / 1000);
   expect(new CursorError('Cursor did not finish successfully (run status error: slow down)', false, true, dec19).resetsAt).toBeUndefined();
 });
+
+test('a sticky paid route yields as soon as included or prepaid capacity returns', () => {
+  const model = 'auto-claude-opus-5-5';
+  const routes: Candidate[] = [
+    { ...opus[0]!, creditWeight: 2 }, opus[2]!,
+    { slug: 'whop-cursor-claude-opus-5-5', usage: 'pool', tier: 'pooled' },
+  ];
+  const snaps = {
+    whop: week(1, 3, { overage: true, creditAccess: { allowed: true, observedAt: now } }),
+    personal: week(1, 3), pool: week(1, 3),
+  };
+  const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { [model]: routes } }, () => snaps, () => now);
+  const pick = () => router.resolve(model, 'warm');
+  expect(pick().slug).toBe(routes[0]!.slug);
+  snaps.pool = week(0.8, 3);
+  expect(pick()).toMatchObject({ slug: routes[2]!.slug, switched: true });
+  snaps.pool = week(1, 3);
+  expect(pick().slug).toBe(routes[0]!.slug);
+  snaps.personal = week(0.8, 3);
+  expect(pick()).toMatchObject({ slug: routes[1]!.slug, switched: true });
+});

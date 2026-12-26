@@ -2,7 +2,7 @@
 // the login refresh and identity pin it owns, streaming, and every refusal Codex can receive.
 import { afterAll, beforeEach, expect, spyOn, test } from 'bun:test';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { ClaudeAccount, claudeBackend, claudeMessages, claudeWebSearches, resolveModel } from '../src/backends/claude';
+import { ClaudeAccount, ThinkingReplay, claudeBackend, claudeMessages, claudeWebSearches, resolveModel } from '../src/backends/claude';
 import { ClaudeUsageLimitError } from '../src/backends/claude-limits';
 import { adaptRequest, type BackendError, estimateVisibleTokens, UsageLookupError } from '../src/backends/contract';
 import type { JsonRecord } from '../src/json';
@@ -479,4 +479,17 @@ test('an OpenAI web_search runs as Anthropic web search and returns web_search_c
   // A forced search the model skipped fails the turn instead of answering from memory.
   anthropic.state.replies.push(() => anthropicStream([{ type: 'text', text: 'from memory' }]));
   await expect(claude.run(hello({ tools: [], web_search: 'forced' }))).rejects.toThrow('without the web search');
+});
+
+test('the bounded replay cache keeps active history ahead of idle calls', () => {
+  const replay = new ThinkingReplay();
+  const blocks = [{ type: 'thinking', signature: 'one' }];
+  replay.remember('active', blocks);
+  for (let i = 1; i < 512; i++) replay.remember(String(i), []);
+  expect(replay.get('active')).toBe(blocks);
+  replay.remember('next', []);
+  expect(replay.get('active')).toBe(blocks);
+  expect(replay.get('1')).toBeUndefined();
+  expect(replay.get('next')).toEqual([]);
+  expect(new ThinkingReplay().get('active')).toBeUndefined();
 });

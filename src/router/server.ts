@@ -235,6 +235,7 @@ export function startRouter(options: RouterOptions) {
   }
 
   const bridgeFlights = new Map<string, BridgeFlight>();
+  const unavailableBridgeModels = new Map<string, number>();
   const bridgeRefusals = new Map<string, BridgeRefusal>();
   /** What history remembers for a request whose GPT helper messages were restated for a subscription model. */
   const historyInputs = new WeakMap<ResponsesBody, ResponseInputItem[]>();
@@ -258,7 +259,7 @@ export function startRouter(options: RouterOptions) {
     const scope = sha256(JSON.stringify(Array.from(forwarded.entries()).sort(([a], [b]) => a.localeCompare(b))));
     const call = (body: ResponsesBody, signal?: AbortSignal) =>
       postJson(upstreamFetch, '/responses', forwarded, body, signal ? AbortSignal.any([signal, AbortSignal.timeout(BRIDGE_TIMEOUT_MS)]) : AbortSignal.timeout(BRIDGE_TIMEOUT_MS));
-    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, jobs: bridgeFlights, refusals: bridgeRefusals });
+    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, jobs: bridgeFlights, refusals: bridgeRefusals, unavailable: unavailableBridgeModels });
   };
 
   /** Validates routing, expands history and makes GPT-only content readable for the target model. */
@@ -284,7 +285,7 @@ export function startRouter(options: RouterOptions) {
     if (!codec || body.generate === false) return expanded;
 
     const local = isLocalModel(body.model);
-    const bridge = bridgeFor(headers);
+    const bridge = local ? bridgeFor(headers) : undefined;
     const originals = new Map<ResponseInputItem, ResponseInputItem>();
     if (local && Array.isArray(expanded.input)) {
       const restored = await restoreAgentMessages(expanded.input, bridge, signal);

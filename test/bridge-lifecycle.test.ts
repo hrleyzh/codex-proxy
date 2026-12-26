@@ -241,3 +241,50 @@ test('a caller connection outage outranks a later refusal, and nothing is rememb
     expect(refusals.size).toBe(0);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('recent model misses move behind working routes only within the same scope, with fallback and expiry', async () => {
+  const dir = await mkdtemp('/tmp/bridge-models-');
+  const seen: string[] = [];
+  const unavailable = new Map<string, number>();
+  let working = 'b';
+  const bridge = (scope: string) => new CompactionBridge(codec, dir, async body => {
+    const model = String(body.model);
+    seen.push(model);
+    return model === working ? success() : Response.json({ error: { code: 'model_not_found' } }, { status: 400 });
+  }, ['a', 'b'], { scope, jobs: new Map(), unavailable });
+  try {
+    await bridge('one').summary('first');
+    await bridge('one').summary('second');
+    expect(seen.splice(0)).toEqual(['a', 'b', 'b']);
+    await bridge('two').summary('other');
+    expect(seen.splice(0)).toEqual(['a', 'b']);
+    working = 'a';
+    await bridge('one').summary('fallback');
+    await bridge('one').summary('recovered');
+    expect(seen.splice(0)).toEqual(['b', 'a', 'a']);
+    for (const key of unavailable.keys()) unavailable.set(key, Date.now() - 1);
+    await bridge('two').summary('expired');
+    expect(seen).toEqual(['a']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('deferred models retain original error priority and transient failures never become catalog misses', async () => {
+  const dir = await mkdtemp('/tmp/bridge-priority-');
+  const seen: string[] = [];
+  let phase = 0;
+  const bridge = new CompactionBridge(codec, dir, async body => {
+    seen.push(String(body.model));
+    if (!phase && body.model === 'a') return Response.json({ error: { code: 'model_not_found' } }, { status: 400 });
+    if (phase === 1) return Response.json({}, { status: body.model === 'a' ? 429 : 503 });
+    return success();
+  }, ['a', 'b'], { scope: 'one', jobs: new Map(), unavailable: new Map() });
+  try {
+    await bridge.summary('first');
+    phase = 1;
+    await expect(bridge.summary('second')).rejects.toMatchObject({ status: 429 });
+    expect(seen.splice(0)).toEqual(['a', 'b', 'b', 'a']);
+    phase = 2;
+    await bridge.summary('third');
+    expect(seen).toEqual(['b']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
