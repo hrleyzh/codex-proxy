@@ -44,6 +44,7 @@ export type ResponseInputItem = {
 /** A request that passed `validateRequest`: a backend may rely on every field's type. */
 export type ResponsesRequest = {
   model: string;
+  prompt_cache_key?: string;
   instructions?: string;
   input: string | ResponseInputItem[];
   tools?: ResponseTool[];

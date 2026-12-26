@@ -17,6 +17,7 @@ import { claudeOutputFormat } from '../protocol/output-format';
 import type { ProxyOutput, ResponsesRequest, OutputSink, ToolCall, WebSearch } from '../protocol/types';
 import { abortable, ProxyTransportError, sleep } from '../transport';
 import { RetryBudget } from './retries';
+import { ClaudeCacheTrace } from './claude-cache';
 import { Admission } from './admission';
 import { claudeLimits, ClaudeUsageLimitError, ClaudeUsageLimits, rateLimitInfo } from './claude-limits';
 import { AccountAuthenticationError, accountAuthRequired, BackendError, CONTEXT_OVERFLOW_TEXT, contextOverflowError, OVERLOADED_TEXT, overloadedError, retryOnce, UsageLookupError, type SubscriptionBackend } from './contract';
@@ -315,12 +316,15 @@ async function errorDetail(response: Response): Promise<string> {
   return (isRecord(error) && typeof error.message === 'string' ? error.message : '').replace(/\s+/g, ' ').slice(0, 300);
 }
 
+const cacheTrace = new ClaudeCacheTrace();
+
 /** Each login owns its token, identity check, thinking replay, quota snapshot and usage sink. */
 export class ClaudeAccount {
   private readonly admission = new Admission('Claude', positiveInt('CLAUDE_MAX_ACTIVE', 8), positiveInt('PROVIDER_MAX_QUEUED', 64));
   rateLimitSink?: (info: unknown) => void;
   readonly options: Readonly<ClaudeAccountOptions>;
   private readonly store: LoginStore;
+  private readonly traceAccount = Symbol();
   private readonly replay = new ThinkingReplay();
   /** The login as last read or refreshed; re-read only when it is expiring or refused (16 ms per keychain read). */
   private cached?: { all: JsonRecord; oauth: JsonRecord };
@@ -593,7 +597,8 @@ export class ClaudeAccount {
     // The prompt the model held is uncached input plus cache writes and reads; Codex compacts on this number.
     const inputTokens = count('input_tokens') + count('cache_creation_input_tokens') + count('cache_read_input_tokens');
     const outputTokens = count('output_tokens');
-    logSafe('claude-turn', { model: String(body.model), ...(webSearches.length ? { web_searches: webSearches.length } : {}), speed: typeof usage.speed === 'string' ? usage.speed : 'unknown', ms: Math.round(performance.now() - started), first_text_ms: firstTextMs === undefined ? null : Math.round(firstTextMs), first_useful_ms: firstUsefulMs === undefined ? null : Math.round(firstUsefulMs), calls: toolCalls.length, input_tokens: inputTokens, cached_tokens: count('cache_read_input_tokens'), cache_write_tokens: count('cache_creation_input_tokens'), stop });
+    const trace = cacheTrace.record(request.prompt_cache_key, this.traceAccount, body, started, inputTokens);
+    logSafe('claude-turn', { ...trace, model: String(body.model), ...(webSearches.length ? { web_searches: webSearches.length } : {}), speed: typeof usage.speed === 'string' ? usage.speed : 'unknown', ms: Math.round(performance.now() - started), first_text_ms: firstTextMs === undefined ? null : Math.round(firstTextMs), first_useful_ms: firstUsefulMs === undefined ? null : Math.round(firstUsefulMs), calls: toolCalls.length, input_tokens: inputTokens, cached_tokens: count('cache_read_input_tokens'), cache_write_tokens: count('cache_creation_input_tokens'), stop });
     const status: Pick<ProxyOutput, 'status' | 'incompleteReason' | 'error'> = stop === 'model_context_window_exceeded'
       ? { status: 'failed', error: { code: 'context_length_exceeded', message: 'Claude reached its context window; compact the conversation to continue.' } }
       : stop === 'max_tokens' || stop === 'refusal' ? { status: 'incomplete', incompleteReason: stop === 'refusal' ? 'content_filter' : 'max_output_tokens' } : {};
