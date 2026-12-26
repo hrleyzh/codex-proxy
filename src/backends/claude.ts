@@ -144,12 +144,24 @@ const TEXT_PARTS = new Set(['input_text', 'output_text', 'text']);
 const text = (value: string): JsonRecord[] => (value ? [{ type: 'text', text: value }] : []);
 const toolId = (id: unknown) => String(id ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128) || 'call';
 
+// HistoryCache freezes shared parts. Remember only unchanged inline images, without
+// retaining any image bytes or sharing provider blocks across requests.
+const passthroughImages = new WeakSet<JsonRecord>();
+
 async function imageBlock(value: JsonRecord, legacy: boolean, signal?: AbortSignal): Promise<JsonRecord[]> {
   const url = imageUrl(value, legacy) ?? '';
-  const inline = /^data:(image\/(?:png|jpeg|gif|webp));base64,(.*)$/s.exec(url);
+  const inline = /^data:(image\/(?:png|jpeg|gif|webp));base64,/.exec(url);
   if (inline) {
-    const fitted = await fitImage(inline[1]!, inline[2]!.replace(/\s/g, ''), undefined, undefined, signal);
+    signal?.throwIfAborted();
+    const data = url.slice(inline[0].length);
+    const known = passthroughImages.has(value);
+    const fitted = known
+      ? { mediaType: inline[1]!, data }
+      : await fitImage(inline[1]!, data.replace(/\s/g, ''), undefined, undefined, signal);
     if ('omitted' in fitted) return text(fitted.omitted);
+    if (!known && Object.isFrozen(value) && typeof value.image_url === 'string' && fitted.data === data && fitted.mediaType === inline[1]) {
+      passthroughImages.add(value);
+    }
     return [{ type: 'image', source: { type: 'base64', media_type: fitted.mediaType, data: fitted.data } }];
   }
   if (url.startsWith('https://')) return [{ type: 'image', source: { type: 'url', url } }];

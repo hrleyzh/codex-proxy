@@ -79,9 +79,13 @@ const sipsShrink: Shrinker = async (bytes, edge, signal) => {
 /** Concurrent callers share a conversion; cancelling the last waiter also kills its codec process. */
 export async function fitImage(mediaType: string, data: string, limit = IMAGE_FIT_BASE64_LIMIT, shrink: Shrinker = sipsShrink, signal?: AbortSignal): Promise<FittedImage> {
   signal?.throwIfAborted();
-  // PNG/GIF/WebP dimensions fit in this tiny prefix; only JPEG may need a metadata scan.
-  const header = Buffer.from(data.slice(0, 44), 'base64');
-  const dimensions = imageDimensions(header[0] === 0xff && header[1] === 0xd8 ? Buffer.from(data, 'base64') : header);
+  // JPEG usually declares its frame near the start. Fall back to a full scan for long metadata.
+  const prefix = data.startsWith('/9j') ? 2048 : 44;
+  const header = Buffer.from(data.slice(0, prefix), 'base64');
+  let dimensions = imageDimensions(header);
+  if (!dimensions && header[0] === 0xff && header[1] === 0xd8 && data.length > prefix) {
+    dimensions = imageDimensions(Buffer.from(data, 'base64'));
+  }
   const tooWide = dimensions !== undefined && Math.max(dimensions.width, dimensions.height) > IMAGE_FIT_MAX_EDGE;
   if (data.length <= limit && !tooWide) return { mediaType, data };
   if (!codecIds.has(shrink)) codecIds.set(shrink, ++nextCodec);
