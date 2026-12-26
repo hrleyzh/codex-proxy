@@ -493,3 +493,30 @@ test('the bounded replay cache keeps active history ahead of idle calls', () => 
   expect(replay.get('next')).toEqual([]);
   expect(new ThinkingReplay().get('active')).toBeUndefined();
 });
+
+test('long histories keep a stable intermediate user prefix without changing the final cache marker or content', async () => {
+  const claude = account().account;
+  for (const [i, count] of [31, 32, 48, 63, 64, 96].entries()) {
+    const input = Array.from({ length: count }, (_, n) => ({ role: 'user', content: 'line ' + n }));
+    await claude.run(hello({ input, tools: TOOLS }));
+    const body = sent(i);
+    const blocks = (body.messages as { content: JsonRecord[] }[]).flatMap(turn => turn.content);
+    const positions = blocks.flatMap((block, index) => block.cache_control ? [index + 1] : []);
+    expect(positions).toEqual(count < 32 ? [count] : [Math.floor(count / 32) * 16, count]);
+    expect(blocks.map(({ cache_control: _marker, ...rest }) => rest)).toEqual(
+      input.map(item => ({ type: 'text', text: item.content })));
+    expect(JSON.stringify(body).match(/"cache_control"/g)?.length).toBe(count < 32 ? 3 : 4);
+  }
+});
+
+test('the intermediate breakpoint lands on a whole tool result, never a tool input or nested block', async () => {
+  const input = Array.from({ length: 32 }, (_, i) => [
+    { type: 'function_call', name: 'exec_command', arguments: '{}', call_id: 'c' + i },
+    { type: 'function_call_output', output: 'output', call_id: 'c' + i },
+  ]).flat();
+  await account().account.run(hello({ input: [{ role: 'user', content: 'hello' }, ...input], tools: TOOLS }));
+  const messages = sent().messages as { role: string; content: JsonRecord[] }[];
+  const marked = messages.flatMap(turn => turn.content.filter(block => block.cache_control));
+  expect(marked.map(block => block.tool_use_id)).toEqual(['c14', 'c31']);
+  expect(marked[0]).toEqual({ type: 'tool_result', tool_use_id: 'c14', content: [{ type: 'text', text: 'output' }], cache_control: { type: 'ephemeral' } });
+});

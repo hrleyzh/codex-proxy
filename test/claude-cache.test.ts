@@ -63,3 +63,14 @@ test('a few very large histories cannot exhaust the block budget or pin stale co
   expect(trace.record('1', account, long, 17, 100000).prefix).toBe('matched');
   expect(trace.record('0', account, long, 18, 100000).prefix).toBe('first');
 });
+
+test('the intermediate marker is a position only and never hides changed content', () => {
+  const trace = new ClaudeCacheTrace();
+  const first = trace.record('thread', account, body([text, marked, text, marked]), 10, 5000);
+  expect(first).toMatchObject({ checkpoint_blocks: 2 });
+  const edited = trace.record('thread', account, body([text, marked, call, marked]), 20, 5000);
+  expect(edited).toMatchObject({ prefix: 'history', common_blocks: 2, checkpoint_blocks: 2, same_checkpoint: true });
+  const moved = trace.record('thread', account, body([marked, text, call, marked]), 30, 5000);
+  expect(moved).toMatchObject({ prefix: 'matched', checkpoint_blocks: 1, same_checkpoint: false });
+  expect(JSON.stringify([first, edited, moved])).not.toContain('private');
+});
