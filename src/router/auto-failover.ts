@@ -12,7 +12,7 @@ import { upstreamFailure, UpstreamStatusError } from './upstream';
 const QUOTA_CODES = new Set(['usage_limit_reached', 'insufficient_quota']);
 const quotaFields = (fields: { type?: string | number; code?: string | number }) => QUOTA_CODES.has(String(fields.type)) || QUOTA_CODES.has(String(fields.code));
 
-export type AutoRouting = { router: SmartRouter; authFailed: (usage: string) => void; refreshUsage?: () => Promise<void> };
+export type AutoRouting = { router: SmartRouter; authFailed: (usage: string) => void; refreshUsage?: (accounts: string[]) => Promise<void> };
 type Context = { auto: string; conversation?: string; attempted: Set<string>; eligible?: Eligibility };
 
 function isAccountAuthFailure(error: unknown): boolean {
@@ -65,7 +65,7 @@ export class AutoFailover {
       }
       if (!refreshed && this.routing.refreshUsage) {
         logSafe('smart-route-refresh', { auto });
-        await abortable(this.routing.refreshUsage(), signal);
+        await abortable(this.routing.refreshUsage(selected.scores.map(s => s.usage)), signal);
         refreshed = true;
         continue;
       }
@@ -76,7 +76,7 @@ export class AutoFailover {
         // Wake at the overflow mark so stale telemetry falls through to last-observed dispatch on time.
         const untilOverflow = this.overflowAfterMs - (Date.now() - started);
         await this.routing.router.waitForCapacity(signal, untilOverflow > 0 ? untilOverflow : 5000);
-        if (this.routing.refreshUsage) await abortable(this.routing.refreshUsage(), signal);
+        if (this.routing.refreshUsage) await abortable(this.routing.refreshUsage(selected.scores.map(s => s.usage)), signal);
         continue;
       }
       // Nothing to wait for (logins broken, budgets spent): overflow now rather than fail.

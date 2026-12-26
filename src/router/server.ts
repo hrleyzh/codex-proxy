@@ -198,7 +198,7 @@ export function startRouter(options: RouterOptions) {
     }).start()
     : undefined;
   const smart = options.autoRouting?.router ?? (smartConfig && usagePoller ? new SmartRouter(smartConfig, () => usagePoller.snapshots()) : undefined);
-  const auto = options.autoRouting ?? (smart && usagePoller ? { router: smart, authFailed: (usage: string) => usagePoller.markAuthFailure(usage), refreshUsage: () => usagePoller.refreshForAdmission() } : undefined);
+  const auto = options.autoRouting ?? (smart && usagePoller ? { router: smart, authFailed: (usage: string) => usagePoller.markAuthFailure(usage), refreshUsage: (accounts: string[]) => usagePoller.refreshForAdmission(accounts) } : undefined);
   const failover = auto ? new AutoFailover(auto) : undefined;
   /** Hosted tools (web_search, image_generation, ...) run on native OpenAI accounts; Claude also runs
    * web_search, with Anthropic's own search. Codex offers
@@ -221,7 +221,7 @@ export function startRouter(options: RouterOptions) {
   /** Replaces an auto slug with the chosen account's slug; a moved conversation drops account-bound reasoning. */
   async function routeAuto(raw: JsonRecord, headers: Headers, signal: AbortSignal): Promise<JsonRecord> {
     if (!smart?.isAuto(raw.model)) return raw;
-    await abortable(usagePoller?.ensureFresh() ?? Promise.resolve(), signal);
+    await abortable(usagePoller?.ensureFresh(smart.config.routes[raw.model]!.map(c => c.usage)) ?? Promise.resolve(), signal);
     const conversation = conversationFor(raw, headers);
     // Normalize using a provisional account, then queue/reserve at dispatch inside the progress
     // stream. Waiting here hid progress and prevented Stop while other chats held the allowance.
