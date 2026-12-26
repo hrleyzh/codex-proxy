@@ -1,6 +1,6 @@
 // Native GPT WebSocket transport through the real router and two loopback WebSocket hops.
 // All upstream frames and credentials are synthetic; these tests never contact a model provider.
-import { expect, setDefaultTimeout, test } from 'bun:test';
+import { expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import type { ServerWebSocket } from 'bun';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -241,8 +241,15 @@ test('router uses HTTP after a real unsupported WebSocket handshake, with the ti
     expect(result.terminal.type).toBe('response.completed');
     expect(http.requests).toHaveLength(1);
     expect(http.requests[0]?.service_tier).toBe('default');
-    expect(remote.messages).toHaveLength(0);
     expect(remote.handshakes).toHaveLength(1);
+    // Bun may hide the upgrade status, so a later turn may try another handshake.
+    await c.turn(body([user('follow-up')], { previous_response_id: response(result.terminal).id, future_field: [true, null] }));
+    expect(http.requests[1]).toMatchObject({
+      service_tier: 'default', future_field: [true, null],
+      input: [user('first'), { role: 'assistant', content: [{ text: 'http-1' }] }, user('follow-up')],
+    });
+    expect(http.requests[1]).not.toHaveProperty('previous_response_id');
+    expect(remote.messages).toHaveLength(0);
   } finally { c.close(); await router.close(); remote.close(); }
 });
 
@@ -379,4 +386,19 @@ test('queued auto turns continue with provider IDs and recover once if provider 
     expect(remote.messages[4]).toMatchObject({ previous_response_id: 'upstream-4', input: [user('last')] });
     expect(remote.messages).toHaveLength(5);
   } finally { c.close(); await app.close(); remote.close(); }
+});
+
+test('a verified socket continuation never encodes the old prefix, even when rewriting the tier', async () => {
+  const remote = upstream();
+  const router = await fixtureRouter({ upstreamWebSocket: true, upstreamSocket: remote.socket, upstreamFetch: noHttp, primaryStandard: true });
+  const c = await client(router);
+  try {
+    await c.turn(body([user('x'.repeat(1_000_000))]));
+    const stringify = spyOn(JSON, 'stringify');
+    try {
+      await c.turn(body([user('next')], { previous_response_id: 'upstream-1', future_field: { opaque: [null, true] } }));
+      expect(stringify.mock.calls.some(([v]) => isRecord(v) && Array.isArray(v.input) && v.input.length > 1)).toBe(false);
+    } finally { stringify.mockRestore(); }
+    expect(remote.messages[1]).toMatchObject({ input: [user('next')], service_tier: 'default', previous_response_id: 'upstream-1', future_field: { opaque: [null, true] } });
+  } finally { c.close(); await router.close(); remote.close(); }
 });
