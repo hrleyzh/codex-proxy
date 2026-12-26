@@ -1,7 +1,8 @@
 import { expect, spyOn, test } from 'bun:test';
 import { isRecord } from '../src/json';
 import { AccountUpstream, standardPrimaryFetch } from '../src/router/account-upstream';
-import { requestJson, requestOptions, rewriteJson } from '../src/router/json-request';
+import { AUTH_HEADERS, fixtureRouter } from './support';
+import { preparedRequest, requestJson, requestOptions, rewriteJson } from '../src/router/json-request';
 import { postJson, type UpstreamFetch } from '../src/router/upstream';
 
 const target = 'https://chatgpt.com/backend-api/codex/responses';
@@ -76,4 +77,43 @@ test('a default-tier external request still strips a stale length without reseri
     expect(new Headers(sent.headers).has('content-length')).toBe(false);
     return new Response('{}');
   })(target, init);
+});
+
+test('the HTTP router encodes only the final tier and sends identical bytes through fetch', async () => {
+  const input = [{ id: 'transient', ...body.input[0] }, { type: 'item_reference', id: 'keep' }];
+  const incoming = JSON.stringify({ ...body, service_tier: 'priority', input });
+  const expected = JSON.stringify({ ...body, input: [body.input[0], input[1]] });
+  let received: string | undefined;
+  const remote = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(req) { received = await req.text(); return Response.json({ id: 'ok', output: [], status: 'completed' }); },
+  });
+  const router = await fixtureRouter({ primaryStandard: true, upstreamFetch: (_url, init) => fetch(remote.url, init) });
+  const parses = spyOn(JSON, 'parse'), serializes = spyOn(JSON, 'stringify');
+  try {
+    const result = await fetch(router.url('/v1/responses'), { method: 'POST', headers: AUTH_HEADERS, body: incoming });
+    expect(result.status).toBe(200);
+    await result.text();
+    expect(received).toBe(expected);
+    expect(parses.mock.calls.filter(([text]) => text.includes('prepared-json'))).toHaveLength(1);
+    expect(serializes.mock.calls.filter(([value]) => isRecord(value) && value.benchmark_marker === 'prepared-json')).toHaveLength(1);
+  } finally {
+    parses.mockRestore(); serializes.mockRestore();
+    await router.close(); remote.stop(true);
+  }
+});
+
+test('header-only copies share one HTTP encoding and rewrites never inherit stale bytes', () => {
+  const init = preparedRequest({ method: 'POST' }, body, 'http');
+  const retry = requestOptions(init, { headers: { 'x-example': '2' } });
+  const serializes = spyOn(JSON, 'stringify');
+  try {
+    expect(retry.body).toBe(init.body);
+    const next = rewriteJson(retry, { service_tier: 'priority' });
+    expect(requestJson(next)?.service_tier).toBe('priority');
+    expect(serializes.mock.calls.filter(([value]) => value === body)).toHaveLength(1);
+    expect(next.body).not.toBe(init.body);
+    expect(requestJson(init)?.service_tier).toBe('default');
+    expect(JSON.parse(String(next.body))).toEqual({ ...body, service_tier: 'priority' });
+  } finally { serializes.mockRestore(); }
 });

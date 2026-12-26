@@ -10,7 +10,7 @@ import { responseObject, streamResponse } from '../src/protocol/output';
 import { pendingResponse, pendingStream } from '../src/protocol/pending';
 import { fitImage } from '../src/protocol/image-fit';
 import { EMPTY_OUTPUT, type ResponsesRequest, type ResponseInputItem } from '../src/protocol/types';
-import { socketRequest } from '../src/router/json-request';
+import { preparedRequest } from '../src/router/json-request';
 import { upstreamAdmission } from '../src/router/admission';
 import { HistoryCache, HistoryMiss } from '../src/router/history';
 import { anthropicFixture, anthropicStream } from './anthropic-fixture';
@@ -229,6 +229,7 @@ test('only empty socket warmups can bypass a full queue, with cancellation and a
   let starts = 0;
   const send = upstreamAdmission()(async () => { starts++; return new Response('upstream'); });
   const url = 'https://chatgpt.com/backend-api/codex/responses';
+  const socketRequest = (options: Omit<RequestInit, 'body'>, body: Record<string, unknown>) => preparedRequest(options, body, 'socket');
   const warm = { model: 'gpt-6.1-sol', generate: false, input: [] };
   const held = await send(url, {});
   const waiting = send(url, {});
@@ -238,7 +239,7 @@ test('only empty socket warmups can bypass a full queue, with cancellation and a
     expect(starts).toBe(1);
     await expect(send(url, socketRequest({ signal: AbortSignal.abort(new Error('stop')) }, warm))).rejects.toThrow('stop');
     for (const init of [
-      { body: JSON.stringify(warm) }, socketRequest({}, { ...warm, input: [{ role: 'user', content: 'keep' }] }),
+      { body: JSON.stringify(warm) }, preparedRequest({}, warm, 'http'), socketRequest({}, { ...warm, input: [{ role: 'user', content: 'keep' }] }),
       socketRequest({}, { ...warm, store: true }), socketRequest({}, { ...warm, generate: true }),
     ]) await expect(send(url, init)).rejects.toThrow('queue is full');
     const independent = await send(url, socketRequest({ headers: { 'chatgpt-account-id': 'other' } }, warm));
