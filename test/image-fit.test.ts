@@ -44,6 +44,42 @@ test('dimensions cover PNG, GIF, JPEG metadata/progressive frames and every WebP
   }
 });
 
+test('JPEG dimensions beyond a long metadata segment still trigger fitting', async () => {
+  const metadata = Buffer.alloc(4098);
+  metadata.set([0xff, 0xe1, 0x10, 0x00]);
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), metadata, Buffer.from([0xff, 0xc0, 0, 7, 8, 0, 24, 0x0c, 0x80])]);
+  const result = await fitImage('image/jpeg', jpeg.toString('base64'), undefined, bytes => {
+    expect(bytes).toEqual(jpeg);
+    return png(20, 1);
+  });
+  expect(result).toEqual({ mediaType: 'image/jpeg', data: png(20, 1).toString('base64') });
+});
+
+test('replaying a frozen screenshot preserves data and isolates request markers and cancellation', async () => {
+  const data = png(12, 10).toString('base64');
+  const image = Object.freeze({ type: 'input_image', image_url: 'data:image/png;base64,' + data });
+  const request = { model: 'claude', input: [{ role: 'user', content: [image] }] };
+  const first = await claudeMessages(request, name => name);
+  first[0]!.content[0]!.cache_control = { type: 'ephemeral' };
+  const replay = await claudeMessages(request, name => name);
+  expect(replay[0]!.content).toEqual([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }]);
+  await expect(claudeMessages(request, name => name, undefined, AbortSignal.abort(new Error('cancelled')))).rejects.toThrow('cancelled');
+});
+
+test('normalized or mutable image URLs are rechecked on every replay', async () => {
+  const spaced = Object.freeze({ type: 'input_image', image_url: 'data:image/png;base64, A\nAA A' });
+  const changing = { type: 'input_image', image_url: 'data:image/png;base64,AAAA' };
+  const nested = Object.freeze({ type: 'input_image', image_url: { url: changing.image_url } });
+  const request = { model: 'claude', input: [{ type: 'function_call', name: 'look', call_id: 'c' },
+    { type: 'function_call_output', call_id: 'c', output: [spaced, changing, nested] }] };
+  await claudeMessages(request, name => name);
+  changing.image_url = 'data:image/jpeg;base64, B B B B';
+  nested.image_url.url = 'data:image/gif;base64, CCCC';
+  const replay = await claudeMessages(request, name => name);
+  expect(replay.at(-1)!.content[0]!.content).toEqual(['png', 'jpeg', 'gif'].map((kind, i) =>
+    ({ type: 'image', source: { type: 'base64', media_type: 'image/' + kind, data: ['AAAA', 'BBBB', 'CCCC'][i] } })));
+});
+
 test('small compressed images above 3000 pixels still need fitting on either axis', async () => {
   for (const [width, height] of [[3001, 1], [1, 3001]]) {
     const data = png(width!, height!).toString('base64');
