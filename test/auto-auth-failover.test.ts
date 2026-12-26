@@ -661,6 +661,78 @@ test('stale telemetry never dispatches to an account whose last reading is spent
   } finally { await f.close(); }
 });
 
+test('a complete live Claude reading replaces routine probes, without consuming the next probe slot', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-headers-'));
+  let now = Date.now(), probes = 0;
+  const clock = spyOn(Date, 'now').mockImplementation(() => now);
+  try {
+    const window = { used_percent: 23, resets_at: now / 1000 + 3600 };
+    await writeFile(join(dir, 'active.json'), JSON.stringify({
+      updated_at: now / 1000, status: 'allowed', overage_status: 'rejected', five_hour: window, seven_day: window,
+    }));
+    const poller = new UsagePoller({ active: { kind: 'claude', configDir: '/active', routerSnapshot: 'active.json' } }, dir, 60000, {
+      readClaudeUsage: async () => { throw new UsageLookupError(429, '300'); },
+      probeClaudeLimits: async () => { probes++; return true; },
+    });
+    await poller.poll();
+    now += 59000; await poller.poll();
+    expect(probes).toBe(0);
+    expect(poller.snapshots().active?.updatedAt).toBe((now - 59000) / 1000);
+    now += 1000; await poller.poll();
+    expect(probes).toBe(1);
+    now += 60000; await poller.poll();
+    expect(probes).toBe(1);
+  } finally { clock.mockRestore(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('routine quota reuse is per account and requires a complete, current reading', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-windows-'));
+  const now = Date.now() / 1000, calls: string[] = [];
+  const window = { used_percent: 25, resets_at: now + 300 };
+  const complete = { updated_at: now, status: 'allowed', five_hour: window, seven_day: window, overage_status: 'allowed' };
+  try {
+    const variants = {
+      valid: {}, future: { updated_at: now + 300 }, reset: { five_hour: { ...window, resets_at: now - 5 } },
+      partial: { seven_day: null }, stale: { updated_at: now - 120 }, invalid: { five_hour: { ...window, used_percent: -1 } },
+      exhausted: { model_windows: { seven_day_opus: { ...window, used_percent: 100 } } },
+      blocked: { status: 'rejected' }, unknown: { overage_status: null }, soon: { seven_day: { ...window, resets_at: now + 10 } },
+    };
+    for (const [name, override] of Object.entries(variants)) await writeFile(join(dir, name), JSON.stringify({ ...complete, ...override }));
+    const ids = [...Object.keys(variants), 'missing'];
+    const poller = new UsagePoller(Object.fromEntries(ids.map(id => [id, { kind: 'claude' as const, configDir: id, routerSnapshot: id }])), dir, 60000, {
+      readClaudeUsage: async () => { throw new UsageLookupError(429, null); },
+      probeClaudeLimits: async id => { calls.push(id); return true; },
+    });
+    await poller.poll();
+    expect(calls.sort()).toEqual(ids.filter(id => id !== 'valid').sort());
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('admission still obtains a new reading when joining a background poll that skipped a probe', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-join-'));
+  const now = Date.now() / 1000, calls: string[] = [];
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  try {
+    const window = { used_percent: 25, resets_at: now + 3600 };
+    await writeFile(join(dir, 'active'), JSON.stringify({ updated_at: now, status: 'allowed', overage_status: 'allowed', five_hour: window, seven_day: window }));
+    const poller = new UsagePoller({
+      active: { kind: 'claude', configDir: 'active', routerSnapshot: 'active' },
+      slow: { kind: 'claude', configDir: 'slow', routerSnapshot: 'slow' },
+    }, dir, 60000, {
+      readClaudeUsage: async id => { if (id === 'slow') await waiting; throw new UsageLookupError(429, null); },
+      probeClaudeLimits: async id => { calls.push(id); return true; },
+    });
+    const started = poller.poll();
+    await Bun.sleep(0);
+    expect(calls).toEqual([]);
+    const joins = Array.from({ length: 20 }, () => poller.refreshForAdmission());
+    finish();
+    await Promise.all([started, ...joins]);
+    expect(calls.sort()).toEqual(['active', 'slow']);
+  } finally { finish(); await rm(dir, { recursive: true, force: true }); }
+});
+
 test('a rate-limited Claude usage endpoint probes inference limits instead of freezing on stale data', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'usage-probe-'));
   const source = { team: { kind: 'claude' as const, configDir: '/fixture', routerSnapshot: 'team.json' } };
