@@ -106,3 +106,39 @@ test('preflight freezes fitting receipts and skips oversized plaintext and escap
   const restored = restorePortableSummary(pack('ready'));
   expect(restored.filter(item => item.type === 'function_call_output')).toEqual([{ ...small, output: 'verified' }]);
 });
+
+test('multipart receipts keep exact JSON at the byte limit and skip oversized newer pairs', () => {
+  const pair = (id: string, text: string) => [
+    { type: 'function_call', call_id: id, arguments: '{"a":1}' },
+    { type: 'function_call_output', call_id: id, output: [{ type: 'input_text', text }] },
+  ];
+  const escaped = '😀\n"\\\ud800';
+  const padding = 16_384 - Buffer.byteLength(JSON.stringify(pair('a', escaped)));
+  const fit = pair('a', escaped + 'x'.repeat(padding));
+  const input = [
+    ...fit, ...pair('b', escaped + 'x'.repeat(padding + 1)),
+    { type: 'computer_call', call_id: 'c' },
+    { type: 'computer_call_output', call_id: 'c', output: { image_url: 'x'.repeat(100_000) } },
+    { type: 'custom_tool_call', call_id: 'd', input: 'x'.repeat(100_000) },
+    { type: 'custom_tool_call_output', call_id: 'd', output: 'ok' },
+    { type: 'function_call', call_id: 'e', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'e', output: [{ image_url: { url: 'x'.repeat(100_000) } }] },
+    ...pair('f', 'done'),
+  ];
+  const pack = prepareSummary(input);
+  const expected = JSON.stringify({ format: 'ccp_context_v2', summary: escaped, anchors: [], tool_history: [...fit, ...pair('f', 'done')] });
+  fit[1]!.output![0]!.text = 'mutated';
+  expect(pack(escaped)).toBe(expected);
+});
+
+test('when a fitting pair crosses capsule capacity, smaller older pairs stay trimmed too', () => {
+  const anchors = Array.from({ length: 11 }, (_, i) => String(i) + 'x'.repeat(8000));
+  const pair = (call_id: string, output: string) => [
+    { type: 'function_call', call_id, arguments: '{}' },
+    { type: 'function_call_output', call_id, output },
+  ];
+  const newest = pair('c', 'done');
+  const input = [...anchors.map(content => ({ role: 'user', content })),
+    ...pair('a', 'tiny'), ...pair('b', 'x'.repeat(8000)), ...newest];
+  expect(JSON.parse(portableSummary('ok', input))).toMatchObject({ anchors, tool_history: newest });
+});
