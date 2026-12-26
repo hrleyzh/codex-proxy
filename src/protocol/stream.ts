@@ -102,7 +102,15 @@ export class SseParser {
     // The usual LF-only chunks use native delimiter search and decode complete lines in place.
     // Partial lines still copy their bytes: callers may reuse an input buffer after feed returns.
     if (bytes.length >= 64 && bytes.indexOf(13, start) === -1) {
-      for (let end = bytes.indexOf(10, start); end !== -1; end = bytes.indexOf(10, start)) {
+      // Native socket deltas arrive as one complete data line and a blank line.
+      // Never take this path across a partial frame or for multiline SSE.
+      const firstLf = bytes.indexOf(10, start);
+      if (start === 0 && this.bytes === 0 && firstLf === bytes.length - 2 && bytes[firstLf + 1] === 10) {
+        if (bytes.length > this.limit) throw new Error('Upstream event too large');
+        this.line(bytes.subarray(0, firstLf), true);
+        return;
+      }
+      for (let end = firstLf; end !== -1; end = bytes.indexOf(10, start)) {
         this.bytes += end - start + 1;
         if (this.bytes > this.limit) throw new Error('Upstream event too large');
         this.line(bytes.subarray(start, end)); start = end + 1;
@@ -136,7 +144,7 @@ export class SseParser {
     if (this.parts.length || this.used) this.line();
     if (!this.ended) this.dispatch();
   }
-  private line(tail: Uint8Array = new Uint8Array()): void {
+  private line(tail: Uint8Array = new Uint8Array(), complete = false): void {
     const bytes = this.parts.length || this.used
       ? Buffer.concat([...this.parts, this.lineBuffer.subarray(0, this.used), tail])
       : Buffer.from(tail.buffer, tail.byteOffset, tail.byteLength);
@@ -144,7 +152,10 @@ export class SseParser {
     // An SSE stream may start with one UTF-8 BOM, including one split across input chunks.
     if (this.firstLine) { this.firstLine = false; if (line.charCodeAt(0) === 0xfeff) line = line.slice(1); }
     if (!line) { this.dispatch(); this.bytes = 0; return; }
-    if (line.startsWith('data:')) this.data.push(line.slice(5).replace(/^ /, ''));
+    if (!line.startsWith('data:')) return;
+    const value = line.slice(line[5] === ' ' ? 6 : 5);
+    if (complete) this.deliver(value);
+    else this.data.push(value);
   }
   private append(bytes: Uint8Array): void {
     let offset = 0;
@@ -157,6 +168,9 @@ export class SseParser {
   private dispatch(): void {
     if (!this.data.length) return;
     const data = this.data.join('\n'); this.data = [];
+    this.deliver(data);
+  }
+  private deliver(data: string): void {
     if (data === '[DONE]') { this.ended = true; return; }
     let event: unknown;
     try { event = JSON.parse(data); }

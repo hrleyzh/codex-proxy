@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
 import { isRecord, type JsonRecord } from '../src/json';
 import { responseObject, streamResponse } from '../src/protocol/output';
 import { sseEvents } from '../src/protocol/stream';
@@ -270,4 +270,59 @@ test('HTTP SSE, client WebSocket and compaction all recover a pre-output capacit
       expect(calls).toBe(2);
     } finally { await app.close(); }
   }
+});
+
+function chunked(...chunks: string[]) {
+  const encoder = new TextEncoder();
+  let index = 0;
+  return new Response(new ReadableStream<Uint8Array>({
+    pull(out) {
+      if (index === chunks.length) out.close();
+      else out.enqueue(encoder.encode(chunks[index++]));
+    },
+  }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream' } });
+}
+
+test('after tool output the relay forwards later chunks once, including a split delta and late capacity failure', async () => {
+  const tool = { type: 'response.output_item.added', item: { type: 'function_call', call_id: 'first', arguments: '' } };
+  const delta = { type: 'response.function_call_arguments.delta', delta: '{"name":"split-test"}' };
+  const bytes = JSON.stringify(delta);
+  let calls = 0, progress = 0;
+  const response = await postJson(async () => {
+    calls++;
+    return chunked(
+      'data: ' + JSON.stringify(tool) + '\n\ndata: ' + bytes.slice(0, 8),
+      bytes.slice(8) + '\r', '\n\r\n',
+      'data: ' + JSON.stringify(failed('late')) + '\n\n',
+    );
+  }, '/responses', new Headers(), body, signal(), () => { progress++; });
+  const parse = spyOn(JSON, 'parse');
+  try {
+    expect(await collect(response)).toEqual([tool, delta, failed('late')]);
+    expect(parse.mock.calls.filter(([value]) => value === bytes)).toHaveLength(1);
+    expect(progress).toBe(4);
+    expect(calls).toBe(1);
+  } finally { parse.mockRestore(); }
+});
+
+test('after a real recovery the response ID and sequence stay bound through all later chunks', async () => {
+  let attempts = 0;
+  const response = await postJson(async () => {
+    if (++attempts === 1) return sse(failed());
+    const events = [
+      created('retry'),
+      { type: 'response.output_text.delta', response_id: 'retry', delta: 'first' },
+      { type: 'response.output_text.delta', response_id: 'retry', delta: 'second' },
+      { type: 'response.completed', response: { id: 'retry', status: 'completed', output: [] } },
+    ];
+    return chunked(...events.map(event => 'data: ' + JSON.stringify(event) + '\n\n'));
+  }, '/responses', new Headers(), body, signal());
+  const events = await collect(response);
+  const id = (events[0]?.response as JsonRecord).id;
+  expect(typeof id).toBe('string');
+  expect(id).not.toBe('retry');
+  expect(events.filter(e => e.delta).map(e => [e.response_id, e.delta])).toEqual([[id, 'first'], [id, 'second']]);
+  expect(events.at(-1)).toMatchObject({ type: 'response.completed', response: { id } });
+  expect(events.map(e => e.sequence_number)).toEqual(events.map((_, i) => i));
+  expect(attempts).toBe(2);
 });

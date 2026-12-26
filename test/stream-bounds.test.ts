@@ -172,3 +172,22 @@ test('large asynchronous decompression lets an unrelated timer run', async () =>
   expect(timer).toBe(true); expect(String(body.value).length).toBe(8 * 1024 * 1024);
   await waiting;
 });
+
+test('complete data lines respect view offsets, a leading BOM, LF limits and pending multiline data', () => {
+  const event = { type: 'response.output_text.delta', delta: 'emoji 🍁 and a newline\n' };
+  const next = { type: 'response.completed', response: { id: 'complete', status: 'completed' } };
+  for (const space of ['', ' ']) {
+    const padded = encoder.encode('prefix\uFEFFdata:' + space + JSON.stringify(event) + '\n\nsuffix');
+    const bytes = padded.subarray(6, padded.length - 6);
+    const seen: StreamEvent[] = [];
+    const parser = new SseParser(value => seen.push(value));
+    parser.feed(bytes);
+    parser.feed(encoder.encode(': comment\ndata: {\n'));
+    parser.feed(encoder.encode('data: ' + JSON.stringify(next).slice(1) + '\n\n'));
+    expect(seen).toEqual([event, next]);
+    expect(parser.ended).toBe(true);
+    expect(() => new SseParser(() => {}, undefined, bytes.length - 1).feed(bytes)).toThrow('Upstream event too large');
+    const exact = new SseParser(value => expect(value).toEqual(event), undefined, bytes.length);
+    exact.feed(bytes); exact.feed(bytes.subarray(3));
+  }
+});
