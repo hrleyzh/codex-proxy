@@ -175,6 +175,7 @@ export class UsagePoller {
   private unhealthy: Record<string, { failedAt: number }> = {};
   private timer?: ReturnType<typeof setInterval>;
   private polling?: Promise<void>;
+  private admissionPending = false;
   private lastAttempt = 0;
   private lastAdmissionRefresh = 0;
   private failures = new Map<string, { count: number; retryAt: number }>();
@@ -256,33 +257,60 @@ export class UsagePoller {
   /** Reservation pressure needs a new provider observation, even inside the normal cache TTL.
    * Coalesce callers and rate-limit retries when the provider is unavailable or work is active. */
   async refreshForAdmission(): Promise<void> {
-    if (this.polling) return this.polling;
-    const now = Date.now() / 1000;
-    if (now - this.lastAdmissionRefresh < 5) return;
-    this.lastAdmissionRefresh = now;
-    await this.poll();
+    if (!this.polling) {
+      const now = Date.now() / 1000;
+      if (now - this.lastAdmissionRefresh < 5) return;
+      this.lastAdmissionRefresh = now;
+    }
+    this.admissionPending = true;
+    return this.poll();
   }
 
   poll(): Promise<void> {
-    return this.polling ??= this.pollOnce().finally(() => { this.polling = undefined; });
+    if (this.polling) return this.polling;
+    const deferred: string[] = [];
+    return this.polling = this.pollOnce(deferred).finally(async () => {
+      // Admission may have joined while a different account was still polling.
+      try {
+        if (this.admissionPending) await Promise.all(deferred.map(id => this.probe(id, this.sources[id]!)));
+        else for (const id of deferred) logSafe('usage-probe-reused', { account: id });
+      } finally { this.admissionPending = false; this.polling = undefined; }
+    });
+  }
+
+  /** Only a recent inference reading from this account can replace another inference request.
+   * Never extend its age, use merged OAuth state, or suppress a probe across a reset. */
+  private recentLimits(file: string, now: number): boolean {
+    let raw: unknown;
+    try { raw = JSON.parse(readFileSync(join(this.stateDir, file), 'utf8')); } catch { return false; }
+    if (!isRecord(raw) || raw.status !== 'allowed' || (raw.overage_status !== 'allowed' && raw.overage_status !== 'rejected')) return false;
+    if (typeof raw.updated_at !== 'number' || raw.updated_at > now || now - raw.updated_at >= 60) return false;
+    if (raw.model_windows !== undefined && !isRecord(raw.model_windows)) return false;
+    return [raw.five_hour, raw.seven_day, ...Object.values(raw.model_windows ?? {})].every(w => isRecord(w)
+      && typeof w.used_percent === 'number' && w.used_percent >= 0 && w.used_percent < 100
+      && typeof w.resets_at === 'number' && Number.isFinite(w.resets_at) && w.resets_at > now + 60);
   }
 
   /** A rate-limited usage endpoint must not freeze an account on stale data: a one-token request
    * returns the same unified limits in its headers (written to the account's router snapshot). */
-  private async probe(id: string, source: UsageSource): Promise<void> {
+  private async probe(id: string, source: UsageSource, deferred?: string[]): Promise<void> {
     if (source.kind !== 'claude' || !source.routerSnapshot || !this.options.probeClaudeLimits || this.unhealthy[id]) return;
     const now = Date.now();
     if (now - (this.probes.get(id) ?? 0) < 120_000) return;
+    if (deferred && !this.admissionPending && this.recentLimits(source.routerSnapshot, now / 1000)) {
+      deferred.push(id);
+      return;
+    }
     this.probes.set(id, now);
     try { const ok = await this.options.probeClaudeLimits(source.configDir); logSafe('usage-probe', { account: id, ok: ok !== false }); }
     catch (error) { logSafe('usage-probe', { account: id, ok: false, authentication: error instanceof AccountAuthenticationError }); }
   }
 
-  private async pollOnce(): Promise<void> {
+  private async pollOnce(deferred: string[]): Promise<void> {
     const now = Math.floor(Date.now() / 1000);
     this.lastAttempt = now;
     await Promise.all(Object.entries(this.sources).map(async ([id, source]) => {
-      if ((this.failures.get(id)?.retryAt ?? 0) > Date.now()) { await this.probe(id, source); return; }
+      if ((this.failures.get(id)?.retryAt ?? 0) > Date.now()) { await this.probe(id, source, deferred); return; }
       const health = this.unhealthy[id];
       try {
         let snap: UsageSnapshot | undefined;
@@ -325,7 +353,7 @@ export class UsagePoller {
         // Admission callers share this per-account backoff. A storm of chats must not prolong a 429.
         const delay = Math.max(Math.min(300_000, (error instanceof UsageLookupError && error.status === 429 ? 60_000 : 5000) * 2 ** Math.min(count - 1, 6)), error instanceof UsageLookupError ? error.retryAfterMs ?? 0 : 0);
         this.failures.set(id, { count, retryAt: Date.now() + delay });
-        if (error instanceof UsageLookupError) await this.probe(id, source);
+        if (error instanceof UsageLookupError) await this.probe(id, source, deferred);
         logSafe('usage-poll', { account: id, failed: true, status: error instanceof UsageLookupError ? error.status : undefined,
           failure: error instanceof AccountAuthenticationError ? 'authentication' : error instanceof UsageLookupError ? 'http' : 'unavailable', retry_ms: delay, at: now });
       }
