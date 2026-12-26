@@ -56,6 +56,21 @@ function plainText(content: ResponseInputItem['content']): string {
     .join('\n');
 }
 
+// JSON takes at least one byte per UTF-16 code unit. Reject only definite misses
+// before copying large arguments, screenshots or multipart logs into temporary JSON.
+function oversizedReceipt(call: ResponseInputItem, output: unknown): boolean {
+  const chars = (value: unknown) => typeof value === 'string' ? value.length : 0;
+  let size = chars(call.input) + chars(call.arguments) + chars(output);
+  if (size > MAX_RECEIPT_BYTES) return true;
+  for (const part of Array.isArray(output) ? output : [output]) {
+    if (!isRecord(part)) continue;
+    const image = part.image_url;
+    size += chars(part.text) + chars(part.data) + chars(isRecord(image) ? image.url : image);
+    if (size > MAX_RECEIPT_BYTES) return true;
+  }
+  return false;
+}
+
 /**
  * Bundles a model's summary with the user's requests verbatim and the newest small tool receipts,
  * so constraints survive compaction exactly. Over capacity it trims the least valuable material
@@ -65,7 +80,9 @@ function plainText(content: ResponseInputItem['content']): string {
 export function prepareSummary(input: ResponseInputItem[]): (summary: string) => string {
   const anchors: string[] = [];
   const seen = new Set<string>();
+  const calls = new Map<string, ResponseInputItem>();
   for (const item of input) {
+    if (item?.call_id && CALL_TYPES.has(item.type ?? '')) calls.set(item.call_id, item);
     if (item?.role !== 'user') continue;
     let text = plainText(item.content);
     if (text.startsWith(SUMMARY_PREFIX)) continue;
@@ -74,26 +91,23 @@ export function prepareSummary(input: ResponseInputItem[]): (summary: string) =>
     if (text && text.length <= MAX_ANCHOR_CHARS && !seen.has(text)) { seen.add(text); anchors.push(text); }
   }
 
-  const calls = new Map(
-    input.filter((item) => CALL_TYPES.has(item?.type ?? '') && item.call_id).map((item) => [item.call_id, item]),
-  );
-  // Only the newest fitting receipts survive. Do not serialize old tool output that cannot be kept.
-  const receipts: ResponseInputItem[] = [];
-  for (let i = input.length - 1; i >= 0 && receipts.length < MAX_RECEIPTS; i--) {
+  // Keep the exact serialized pairs for the capsule. Only their two outer brackets
+  // disappear when inserting the pair in tool_history. The first pair needs no comma.
+  const receipts: string[] = [];
+  let bytes = Buffer.byteLength(JSON.stringify({ anchors, tool_history: [] }));
+  for (let i = input.length - 1; i >= 0 && bytes < PORTABLE_CAPACITY && receipts.length < MAX_RECEIPTS; i--) {
     const item = input[i]!;
-    if (!OUTPUT_TYPES.has(item?.type ?? '') || !calls.has(item.call_id)) continue;
-    // JSON encoding uses at least one byte per UTF-16 code unit. Skip giant logs before copying them.
-    if (typeof item.output === 'string' && item.output.length > MAX_RECEIPT_BYTES) continue;
-    if (Buffer.byteLength(JSON.stringify([calls.get(item.call_id), item])) <= MAX_RECEIPT_BYTES) receipts.push(item);
-  }
-  receipts.reverse();
-  const toolHistory = () => receipts.flatMap((item) => [calls.get(item.call_id), item]);
-  let bytes = Buffer.byteLength(JSON.stringify({ anchors, tool_history: toolHistory() }));
-
-  while (bytes > PORTABLE_CAPACITY && receipts.length) {
-    const item = receipts.shift()!;
-    // The pair loses its brackets, plus the comma separating it from the next pair.
-    bytes -= Buffer.byteLength(JSON.stringify([calls.get(item.call_id), item])) - 2 + (receipts.length ? 1 : 0);
+    if (!item?.call_id || !OUTPUT_TYPES.has(item.type ?? '')) continue;
+    const call = calls.get(item.call_id);
+    if (!call || oversizedReceipt(call, item.output)) continue;
+    const pair = JSON.stringify([call, item]);
+    const length = Buffer.byteLength(pair);
+    if (length > MAX_RECEIPT_BYTES) continue;
+    const extra = length - 2 + (receipts.length ? 1 : 0);
+    // Trimming drops this pair and every older one before touching any anchors.
+    if (bytes + extra > PORTABLE_CAPACITY) break;
+    bytes += extra;
+    receipts.push(pair.slice(1, -1));
   }
   let omitted = 0;
   while (bytes > PORTABLE_CAPACITY && anchors.length - omitted > 2) {
@@ -114,8 +128,11 @@ export function prepareSummary(input: ResponseInputItem[]): (summary: string) =>
     : '';
   // Capture just the bounded selection before the provider runs. No second pass over the
   // transcript and no changes to the preflighted receipts if a backend mutates its input.
-  const tool_history = structuredClone(toolHistory());
-  return summary => JSON.stringify({ format: CONTEXT_FORMAT, summary: summary + note, anchors, tool_history });
+  const history = receipts.reverse().join(',');
+  return summary => {
+    const prefix = JSON.stringify({ format: CONTEXT_FORMAT, summary: summary + note, anchors });
+    return prefix.slice(0, -1) + ',"tool_history":[' + history + ']}';
+  };
 }
 
 export function portableSummary(summary: string, input: ResponseInputItem[] = []): string {

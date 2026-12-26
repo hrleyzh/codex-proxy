@@ -23,6 +23,7 @@ import { abortable, failureStream, transportError, transportFailureEvent } from 
 import { upstreamAdmission } from './admission';
 import { NativeAuth } from './auth';
 import { AccountUpstream, accountModel, standardPrimaryFetch, type AccountOptions } from './account-upstream';
+import { CompactionFailures } from './compaction-failures';
 import { CompactionBridge, DEFAULT_BRIDGE_MODELS, dropForeignReasoning, normalizeAgentPayloads, normalizeToolSearchIds, restoreAgentMessages, type BridgeFlight, type BridgeRefusal } from './bridge';
 import { compactRequest, fallbackSummary, prepareSummary, SummaryCodec } from './capsule';
 import { HistoryCache, HistoryMiss } from './history';
@@ -162,6 +163,7 @@ export function startRouter(options: RouterOptions) {
   const compactionIdleMs = Math.min(timeoutMs, options.compactionIdleMs ?? 120_000);
 
   const stateDir = options.summaryKeyFile ? dirname(options.summaryKeyFile) : undefined;
+  const compactionFailures = new CompactionFailures();
   const codec = options.summaryKeyFile ? new SummaryCodec(readFileSync(options.summaryKeyFile)) : undefined;
   if (stateDir) {
     trackClaudeUsage(join(stateDir, 'claude-usage.json'));
@@ -389,12 +391,14 @@ export function startRouter(options: RouterOptions) {
       // refresh this deadline, so a long stream can finish and a silent one can retry.
       const idle = idleDeadline(signal, compactionIdleMs);
       const forwarded = jsonHeaders(headers, { stripCodexMetadata: true });
+      const failureInfo = (fields: UpstreamErrorFields) =>
+        compactionFailures.record(request, conversationFor(body, headers), fields);
       const upstream = await runAccount(request, signal, () => watchBody(offline
         ? connectUpstream(upstreamFetch, '/responses', forwarded, { ...clean, model: request.model, input: request.input }, idle, signal, offline)
         : postJson(upstreamFetch, '/responses', forwarded, { ...clean, model: request.model, input: request.input }, idle.signal, idle.touch), idle));
       if (!upstream.ok) {
         const { detail, fields } = await upstreamFailure(upstream);
-        log.warn('compact-upstream', { status: upstream.status, detail_chars: detail.length });
+        log.warn('compact-upstream', { status: upstream.status, detail_chars: detail.length, ...failureInfo(fields) });
         throw new UpstreamStatusError(`OpenAI compaction request failed HTTP ${upstream.status}${detail ? `: ${detail}` : ''}`, upstream.status, fields);
       }
       await sseEvents(upstream, (event) => {
@@ -409,7 +413,8 @@ export function startRouter(options: RouterOptions) {
       });
       if (terminal && terminal.type !== 'response.incomplete') {
         const failure = upstreamStreamFailure(terminal, 'compaction');
-        log.warn('compact-failed', { terminal: terminal.type, status: failure.status, classified: failure.fields.code !== undefined });
+        log.warn('compact-failed', { terminal: terminal.type, status: failure.status, classified: failure.fields.code !== undefined,
+          ...failureInfo(failure.fields) });
         throw failure;
       }
       // An incomplete summary (e.g. the output cap) still carries the work so far, and the capsule keeps
