@@ -5,13 +5,13 @@ import { logSafe } from '../log';
 import type { ResponsesBody, StreamEvent } from '../protocol/types';
 import { reconnectTransport, retryDelayMs, sleep, transportError } from '../transport';
 import { inspectCapacity, isCapacityResponse, recoverCapacity } from './capacity';
-import { requestOptions, socketRequest } from './json-request';
+import { preparedRequest, requestOptions } from './json-request';
 
 export const UPSTREAM_URL = 'https://chatgpt.com/backend-api/codex';
 
 export type UpstreamFetch = (url: string, init: RequestInit) => Promise<Response>;
-// Only the native socket path owns an already parsed, immutable history for this attempt.
-type Destination = UpstreamFetch | { socket: UpstreamFetch };
+// Only router-owned transports can borrow the normalized history for this attempt.
+type Destination = UpstreamFetch | { transport: 'socket' | 'http'; fetch: UpstreamFetch };
 
 /**
  * An upstream HTTP failure that keeps OpenAI's status, so Codex applies its own retry policy:
@@ -171,10 +171,10 @@ export async function postJson(
 ): Promise<Response> {
   const request = withoutItemIds(body);
   const options = { method: 'POST', headers, redirect: 'error' } as const;
-  const upstreamFetch = typeof destination === 'function' ? destination : destination.socket;
+  const upstreamFetch = typeof destination === 'function' ? destination : destination.fetch;
   const init = typeof destination === 'function'
     ? { ...options, body: JSON.stringify(request) }
-    : socketRequest(options, request);
+    : preparedRequest(options, request, destination.transport);
   const retries = nonNegativeInt('UPSTREAM_5XX_RETRIES', 4);
   const baseDelayMs = nonNegativeInt('UPSTREAM_RETRY_BASE_MS', 200);
   return recoverCapacity(async signal => {

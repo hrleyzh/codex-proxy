@@ -5,6 +5,7 @@ import { AccountUpstream, nativeAccountRequest, standardPrimaryFetch, type Accou
 import { startRouter } from '../src/router/server';
 import { buildCatalog } from '../src/catalog';
 import { requestJson } from '../src/router/json-request';
+import { postJson } from '../src/router/upstream';
 
 const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
@@ -514,4 +515,26 @@ test('Business offer selects only Fast, only for the opted-in model and eligible
   ] }));
   await turn();
   expect(calls.at(-1)).toBe('default');
+});
+
+test('a routed HTTP retry reuses the final model and tier encoding after refresh', async () => {
+  const { options, write } = await fixture();
+  options.fastest = true;
+  options.refresh = async () => { await write(Date.now() / 1000 + 7200); };
+  const sent: string[] = [];
+  const account = new AccountUpstream(options, async (_url, init) => {
+    sent.push(String(init.body));
+    return new Response('{}', { status: sent.length === 1 ? 401 : 200 });
+  });
+  const body = { model: 'secondary-gpt-6-astra', input: [{ role: 'user', content: 'large-http-history' }],
+    service_tier: 'default', reasoning: { effort: 'high' }, future: [null, 3] };
+  const expected = JSON.stringify({ ...body, model: 'gpt-6-astra', service_tier: 'ultrafast' });
+  const parses = spyOn(JSON, 'parse'), serializes = spyOn(JSON, 'stringify');
+  try {
+    const result = await postJson({ transport: 'http', fetch: account.fetch }, '/responses', new Headers(), body, AbortSignal.timeout(5000));
+    expect(result.status).toBe(200);
+    expect(sent).toEqual([expected, expected]);
+    expect(parses.mock.calls.filter(([text]) => text.includes('large-http-history'))).toHaveLength(0);
+    expect(serializes.mock.calls.filter(([value]) => typeof value === 'object' && value !== null && 'future' in value)).toHaveLength(1);
+  } finally { parses.mockRestore(); serializes.mockRestore(); }
 });

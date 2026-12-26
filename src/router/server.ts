@@ -158,7 +158,7 @@ export function startRouter(options: RouterOptions) {
     const routed = accounts.reduce((transport, account) => account.withTransport(transport), bounded);
     return options.primaryStandard ? standardPrimaryFetch(routed) : routed;
   };
-  const upstreamFetch = withPolicy(base);
+  const httpUpstream = { transport: 'http', fetch: withPolicy(base) } as const;
   const timeoutMs = options.upstreamTimeoutMs ?? 900_000;
   const compactionIdleMs = Math.min(timeoutMs, options.compactionIdleMs ?? 120_000);
 
@@ -267,7 +267,7 @@ export function startRouter(options: RouterOptions) {
     const catalog = entries.filter(([name]) => !requestIds.has(name));
     const catalogScope = catalog.length === entries.length ? scope : sha256(JSON.stringify(catalog));
     const call = (body: ResponsesBody, signal?: AbortSignal) =>
-      postJson(upstreamFetch, '/responses', forwarded, body, signal ? AbortSignal.any([signal, AbortSignal.timeout(BRIDGE_TIMEOUT_MS)]) : AbortSignal.timeout(BRIDGE_TIMEOUT_MS));
+      postJson(httpUpstream, '/responses', forwarded, body, signal ? AbortSignal.any([signal, AbortSignal.timeout(BRIDGE_TIMEOUT_MS)]) : AbortSignal.timeout(BRIDGE_TIMEOUT_MS));
     return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, catalogScope, jobs: bridgeFlights, refusals: bridgeRefusals, unavailable: unavailableBridgeModels });
   };
 
@@ -394,8 +394,8 @@ export function startRouter(options: RouterOptions) {
       const failureInfo = (fields: UpstreamErrorFields) =>
         compactionFailures.record(request, conversationFor(body, headers), fields);
       const upstream = await runAccount(request, signal, () => watchBody(offline
-        ? connectUpstream(upstreamFetch, '/responses', forwarded, { ...clean, model: request.model, input: request.input }, idle, signal, offline)
-        : postJson(upstreamFetch, '/responses', forwarded, { ...clean, model: request.model, input: request.input }, idle.signal, idle.touch), idle));
+        ? connectUpstream(httpUpstream, '/responses', forwarded, { ...clean, model: request.model, input: request.input }, idle, signal, offline)
+        : postJson(httpUpstream, '/responses', forwarded, { ...clean, model: request.model, input: request.input }, idle.signal, idle.touch), idle));
       if (!upstream.ok) {
         const { detail, fields } = await upstreamFailure(upstream);
         log.warn('compact-upstream', { status: upstream.status, detail_chars: detail.length, ...failureInfo(fields) });
@@ -495,14 +495,14 @@ export function startRouter(options: RouterOptions) {
         return pendingRelay(body, signal => runAccount(body, signal, () => {
           // Time upstream silence from dispatch, excluding the local admission queue.
           const pendingIdle = idleDeadline(signal, timeoutMs);
-          return watchBody(connectUpstream(upstreamFetch, upstreamPath, headers, body, pendingIdle, signal), pendingIdle);
+          return watchBody(connectUpstream(httpUpstream, upstreamPath, headers, body, pendingIdle, signal), pendingIdle);
         }).then(response => observeResponse(response, response => remember(body, response))), req.signal, pendingFailure, async response => {
           const { detail, fields } = await upstreamFailure(response);
           return upstreamFailedEvent(response.status, `OpenAI returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`, fields);
         }, options.heartbeatMs);
       }
       try {
-        return relay(observeResponse(await runAccount(body, idle.signal, () => watchBody(postJson(upstreamFetch, upstreamPath, headers, body, idle.signal, idle.touch), idle)), response => remember(body, response)));
+        return relay(observeResponse(await runAccount(body, idle.signal, () => watchBody(postJson(httpUpstream, upstreamPath, headers, body, idle.signal, idle.touch), idle)), response => remember(body, response)));
       } catch (error) {
         // Offline before any upstream byte: keep this request pending with progress frames instead of
         // spending one of Codex's five stream reconnects on every outage retry. The first attempt
@@ -512,7 +512,7 @@ export function startRouter(options: RouterOptions) {
         log.warn('upstream-offline', { path: upstreamPath });
         return pendingRelay(body, (signal) => {
           const pendingIdle = idleDeadline(signal, timeoutMs);
-          return runAccount(body, signal, () => watchBody(connectUpstream(upstreamFetch, upstreamPath, headers, body, pendingIdle, signal), pendingIdle)).then(response => observeResponse(response, response => remember(body, response)));
+          return runAccount(body, signal, () => watchBody(connectUpstream(httpUpstream, upstreamPath, headers, body, pendingIdle, signal), pendingIdle)).then(response => observeResponse(response, response => remember(body, response)));
         }, req.signal, pendingFailure, async (response) => {
           const { detail, fields } = await upstreamFailure(response);
           log.warn('upstream', { status: response.status, detail_chars: detail.length });
@@ -557,7 +557,7 @@ export function startRouter(options: RouterOptions) {
       // Buffered only when another account may need to resend it (multipart edits stay within MAX_BODY_BYTES).
       const body = fallback ? await req.arrayBuffer() : req.body;
       const init = { method: 'POST', headers: upstreamHeaders(req.headers), body, signal: idle.signal, redirect: 'error' } satisfies RequestInit;
-      const response = await watchBody(upstreamFetch(target, init), idle);
+      const response = await watchBody(httpUpstream.fetch(target, init), idle);
       // A login without the entitlement (a Free plan) is refused outright; the designated account serves it instead.
       if (!fallback || (response.status !== 401 && response.status !== 403)) return relay(response);
       await response.body?.cancel().catch(() => {});
@@ -707,7 +707,7 @@ export function startRouter(options: RouterOptions) {
     // An outage before OpenAI answers keeps the turn pending with progress frames (the socket is
     // already open, so nothing about the status line is lost); a real HTTP status still arrives below.
     const queued = failover?.tracked(body) ? { ...responseObject(body, EMPTY_OUTPUT), status: 'in_progress' } : undefined;
-    const fetchUpstream = session ? { socket: withPolicy(session.transport(previous, queued?.id)) } : upstreamFetch;
+    const fetchUpstream = session ? { transport: 'socket' as const, fetch: withPolicy(session.transport(previous, queued?.id)) } : httpUpstream;
     let stop: (() => void) | undefined;
     if (queued) {
       idle.done();
