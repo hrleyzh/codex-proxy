@@ -123,7 +123,7 @@ test('concurrent HTTP and WebSocket history restoration shares one flight even i
   }
 });
 
-test.each(['header metadata', 'credential rotation'])('bridge flights isolate %s and failures do not poison retries', async context => {
+test.each(['x-fixture-context', 'thread-id', 'credential rotation'])('bridge flights isolate %s and failures do not poison retries', async context => {
   const release = deferred<void>();
   const firstStarted = deferred<void>();
   const bothStarted = deferred<void>();
@@ -143,16 +143,16 @@ test.each(['header metadata', 'credential rotation'])('bridge flights isolate %s
   try {
     const first = fetch(app.url('/v1/responses'), { method: 'POST', headers: AUTH_HEADERS, body: JSON.stringify(body) });
     await firstStarted.promise;
-    const headers = { ...AUTH_HEADERS };
+    const headers: Record<string, string> = { ...AUTH_HEADERS };
     if (context === 'credential rotation') {
       await Bun.write(app.dir + '/auth.json', JSON.stringify({
         auth_mode: 'chatgpt', tokens: { access_token: 'rotated-fixture-token', account_id: 'fixture-account' },
       }));
       headers.authorization = 'Bearer rotated-fixture-token';
-    }
+    } else headers[context] = 'other';
     // Both callers authenticate, but must retain their own effective upstream context.
     const second = fetch(app.url('/v1/responses'), {
-      method: 'POST', headers: context === 'header metadata' ? { ...headers, 'x-fixture-context': 'other' } : headers, body: JSON.stringify(body),
+      method: 'POST', headers, body: JSON.stringify(body),
     });
     await bothStarted.promise;
     release.resolve();
@@ -166,4 +166,42 @@ test.each(['header metadata', 'credential rotation'])('bridge flights isolate %s
     release.resolve();
     await app.close();
   }
+});
+
+test('catalog misses follow the same account across chats without changing the forwarded context', async () => {
+  const attempts: string[] = [];
+  const app = await fixtureRouter({
+    summaryKey: Buffer.alloc(32, 9),
+    bridgeModels: ['first', 'second'],
+    upstreamFetch: async (_url, init) => {
+      const request = JSON.parse(String(init.body)) as ResponsesBody;
+      const headers = new Headers(init.headers);
+      attempts.push([request.model, ...['session-id', 'thread-id', 'x-client-request-id', 'x-codex-window-id'].map(k => headers.get(k))].join('/'));
+      if (request.model === 'first') return Response.json({ error: { code: 'model_not_found' } }, { status: 400 });
+      return streamResponse(responseObject(request, output));
+    },
+  });
+  const original = claudeBackend.run;
+  claudeBackend.run = async () => output;
+  const restore = async (id: string, extra: Record<string, string> = {}) => {
+    const response = await fetch(app.url('/v1/responses'), {
+      method: 'POST',
+      headers: { ...AUTH_HEADERS, 'session-id': id, 'thread-id': id, 'x-client-request-id': id, 'x-codex-window-id': id, ...extra },
+      body: JSON.stringify({ ...body, input: [{ type: 'compaction', encrypted_content: 'gAAAA-' + id }] }),
+    });
+    await response.text();
+    expect(response.status).toBe(200);
+    return attempts.splice(0);
+  };
+  try {
+    expect(await restore('a')).toEqual(['first/a/a/a/a', 'second/a/a/a/a']);
+    expect(await restore('b')).toEqual(['second/b/b/b/b']);
+    for (const name of ['x-codex-routing-hint', 'openai-beta', 'x-fixture-context']) {
+      expect(await restore(name, { [name]: 'different' })).toHaveLength(2);
+    }
+    await Bun.write(app.dir + '/auth.json', JSON.stringify({
+      auth_mode: 'chatgpt', tokens: { access_token: 'rotated-fixture-token', account_id: 'fixture-account' },
+    }));
+    expect(await restore('c', { authorization: 'Bearer rotated-fixture-token' })).toHaveLength(2);
+  } finally { claudeBackend.run = original; await app.close(); }
 });

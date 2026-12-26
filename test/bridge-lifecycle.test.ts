@@ -125,6 +125,22 @@ test('a helper message OpenAI refuses to restate becomes a notice, and the refus
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('a shared model catalog does not share restoration refusals between request contexts', async () => {
+  const dir = await mkdtemp('/tmp/bridge-catalog-');
+  const jobs = new Map(), refusals = new Map();
+  let calls = 0;
+  const bridge = (scope: string) => new CompactionBridge(codec, dir, async () => {
+    calls++;
+    return flagged();
+  }, ['a'], { scope, catalogScope: 'same', jobs, refusals });
+  try {
+    for (const scope of ['first', 'first', 'second']) {
+      await expect(bridge(scope).summary('same-input')).rejects.toBeInstanceOf(UpstreamStatusError);
+    }
+    expect(calls).toBe(2);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('a refusal returned as a plain HTTP 400 is handled the same way', async () => {
   const dir = await mkdtemp('/tmp/bridge-refused-400-'); let calls = 0;
   const bridge = new CompactionBridge(codec, dir, async () => { calls++; return new Response('{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."}}', { status: 400 }); }, ['gpt-a', 'work-gpt-a']);

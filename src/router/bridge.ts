@@ -114,7 +114,7 @@ export class CompactionBridge {
     private readonly dir: string,
     private readonly fetchUpstream: UpstreamCall,
     private readonly models: readonly string[] = DEFAULT_BRIDGE_MODELS,
-    private readonly flights: { scope: string; jobs: Map<string, BridgeFlight>; refusals?: Map<string, BridgeRefusal>; unavailable?: Map<string, number> } = { scope: '', jobs: new Map(), refusals: new Map() },
+    private readonly flights: { scope: string; catalogScope?: string; jobs: Map<string, BridgeFlight>; refusals?: Map<string, BridgeRefusal>; unavailable?: Map<string, number> } = { scope: '', jobs: new Map(), refusals: new Map() },
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
@@ -173,13 +173,13 @@ export class CompactionBridge {
     const denied: UpstreamStatusError[] = [];
     // A stream that broke mid-read is transient: retrying the turn may succeed, so it outranks a refusal.
     let dropped: Error | undefined;
-    // Defer only explicit catalog misses in this request scope. Still try every model if needed.
+    // Only model availability can span requests. Flights and refusals keep the full scope.
     const unavailable = this.flights.unavailable;
     const now = Date.now();
-    const keyFor = (model: string) => `${this.flights.scope}:${model}`;
+    const keyFor = (model: string) => `${this.flights.catalogScope ?? this.flights.scope}:${model}`;
     const deferred = (model: string) => Number((unavailable?.get(keyFor(model)) ?? 0) > now);
     const models = unavailable?.size ? [...this.models].sort((a, b) => deferred(a) - deferred(b)) : this.models;
-    for (const model of models) {
+    for (const [attempt, model] of models.entries()) {
       const index = this.models.indexOf(model);
       signal.throwIfAborted();
       let response: Response;
@@ -255,7 +255,7 @@ export class CompactionBridge {
       }
       signal.throwIfAborted();
       await Bun.write(file, this.codec.seal(text));
-      log.info('bridge-summary', { model, chars: text.length });
+      log.info('bridge-summary', { model, chars: text.length, skipped_models: Math.max(0, index - attempt) });
       return text;
     }
 
