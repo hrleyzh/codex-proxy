@@ -1,6 +1,7 @@
 // Bounded account retries before output: auto routes may change accounts, explicit slugs never do.
 import { AccountAuthenticationError, accountAuthRequired, BackendError } from '../backends/contract';
 import { ClaudeUsageLimitError } from '../backends/claude-limits';
+import { GrantUnavailable } from '../backends/grants';
 import { CursorError } from '../backends/cursor';
 import { isLocalModel } from '../backends/registry';
 import { logSafe } from '../log';
@@ -172,7 +173,7 @@ export class AutoFailover {
         return result;
       } catch (error) {
         const authFailure = isAccountAuthFailure(error);
-        const quotaFailure = error instanceof ClaudeUsageLimitError || error instanceof CursorError && error.usageLimit || error instanceof UpstreamStatusError && quotaFields(error.fields);
+        const quotaFailure = error instanceof GrantUnavailable || error instanceof ClaudeUsageLimitError || error instanceof CursorError && error.usageLimit || error instanceof UpstreamStatusError && quotaFields(error.fields);
         if ((!authFailure && !quotaFailure) || signal?.aborted || error instanceof RedispatchError) throw error;
         const failed = this.routing.router.config.routes[context.auto]!.find(c => c.slug === body.model);
         if (!failed) throw error;

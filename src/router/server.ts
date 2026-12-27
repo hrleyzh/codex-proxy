@@ -10,7 +10,7 @@ import { loadSmartConfig, SmartRouter, type Eligibility } from './smart-route';
 import { loadUsageSources, UsagePoller } from './usage-poller';
 import { AutoFailover, type AutoRouting } from './auto-failover';
 import { BackendError, terminalEvent } from '../backends/contract';
-import { assertRoutable, backendFor, isLocalModel, claudeAccounts, servesHostedTools } from '../backends/registry';
+import { assertRoutable, backendFor, grantSnapshots, isLocalModel, claudeAccounts, servesHostedTools } from '../backends/registry';
 import { isRecord, randomId, sha256, type JsonRecord } from '../json';
 import { log, logSafe } from '../log';
 import { responseObject, streamResponse } from '../protocol/output';
@@ -176,6 +176,15 @@ export function startRouter(options: RouterOptions) {
 
   // Auto models: deterministic per-request account balancing from live usage (smart-routes.json).
   const smartConfig = stateDir ? loadSmartConfig(stateDir) : undefined;
+  // A missing key or removed grant must never turn a local alias into an upstream model.
+  if (smartConfig) for (const [route, candidates] of Object.entries(smartConfig.routes)) {
+    for (const candidate of candidates) {
+      if (!candidate.slug.startsWith('grant-') && !candidate.usage.startsWith('grant-')) continue;
+      const actual = backendFor(candidate.slug)?.models[candidate.slug];
+      if (!actual || route !== 'auto-' + actual || candidate.tier !== 'pooled' || candidate.usage !== candidate.slug || candidate.creditWeight !== undefined)
+        throw new Error('Prepaid routes require a configured, same-model pooled candidate with matching usage');
+    }
+  }
   const smartSettings: unknown = smartConfig && stateDir ? JSON.parse(readFileSync(join(stateDir, 'smart-routes.json'), 'utf8')) : undefined;
   const authCommand = (key: string): string[] | undefined => {
     const value: unknown = isRecord(smartSettings) ? smartSettings[key] : undefined;
@@ -197,7 +206,7 @@ export function startRouter(options: RouterOptions) {
       },
     }).start()
     : undefined;
-  const smart = options.autoRouting?.router ?? (smartConfig && usagePoller ? new SmartRouter(smartConfig, () => usagePoller.snapshots()) : undefined);
+  const smart = options.autoRouting?.router ?? (smartConfig && usagePoller ? new SmartRouter(smartConfig, () => ({ ...usagePoller.snapshots(), ...grantSnapshots() })) : undefined);
   const auto = options.autoRouting ?? (smart && usagePoller ? { router: smart, authFailed: (usage: string) => usagePoller.markAuthFailure(usage), refreshUsage: (accounts: string[]) => usagePoller.refreshForAdmission(accounts) } : undefined);
   const failover = auto ? new AutoFailover(auto) : undefined;
   /** Hosted tools (web_search, image_generation, ...) run on native OpenAI accounts; Claude also runs
