@@ -4,5 +4,6 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+delete process.env.PREPAID_RESPONSES_DIR;
 process.env.GROK_HOME = mkdtempSync(join(tmpdir(), 'grok-home-'));
 process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'claude-config-'));

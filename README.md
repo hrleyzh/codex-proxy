@@ -689,3 +689,39 @@ tool_timeout_sec = 600
 ```
 
 `CODEX_ROUTER_URL` overrides the router address (default `http://127.0.0.1:3468/v1`).
+
+### Optional prepaid Responses accounts
+
+Keep clients on their current auto model and local URL. The router can use a dedicated OpenAI or
+xAI API grant as additional pooled capacity for an exact model. This is off by default. It never
+reads ordinary API environment variables or shares subscription headers with an API provider.
+Setup requires a verified organization, model capabilities, pricing, current balance, expiry,
+a dedicated project with paid fallback and recharge disabled, and approval for the data sent there.
+Check the provider account directly. A promotional redemption alone does not establish these facts.
+
+1. Use a private directory (0700) outside the checkout. Set `PREPAID_RESPONSES_DIR` in the
+   router process only. Put the provider-issued key in `openai.key` or `xai.key` (0600).
+2. Add `grants.json` (0600) with an object keyed by `openai` or `xai`. Each entry has
+   `model` (the exact gpt- or grok- model), supported `efforts` (array), `contextWindow`,
+   `maxOutputTokens`, `verifiedAt` and `expiresAt` (Unix seconds), `prepaidOnly: true`,
+   `budgetCents` and `reserveCents` (positive integers). Match the auto route's full
+   context and effort range. Leave headroom for outstanding provider usage.
+3. In the matching `auto-<model>` route, append a candidate with `tier: "pooled"` and
+   both `slug` and `usage` equal to `grant-<provider>-<model>`. Do not add a polling
+   source. Restart when idle. The API account has no separate picker entry.
+4. Test with synthetic input and a client tool before sending real work. To roll back,
+   remove that candidate and unset the directory on the next idle restart.
+
+The router holds a fixed worst-case allowance for **each upstream request**, including tool
+continuations, before sending bytes. Set the reserve high enough for the maximum possible input,
+images, output, reasoning and pricing tier. The local ledger is a conservative dispatch cap,
+not provider billing telemetry. It never refunds on cancellation or errors. Keep `usage.sqlite`
+with the account across restarts. Only one machine should own a given pool. The budget is
+cumulative, so when reconciling it equals holds already recorded plus the newly verified safe
+allocation. Reconfirm within 24 hours or the pool stops. Expiry, missing allowance, and provider
+refusals do not enable paid API usage. Enterprise overage remains governed independently by the
+existing work account policy. Never use this feature where a hard provider-side billing restriction
+cannot be verified.
+
+Warmups never generate. Thread cache keys survive tool turns. Reasoning replay is isolated by
+account. Client-side tools use the normal Responses bridge. Provider-hosted tools are not emulated.
