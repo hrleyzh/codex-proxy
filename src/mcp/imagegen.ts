@@ -14,7 +14,7 @@ const MIME: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg'
 
 type Env = Record<string, string | undefined>;
 type ToolResult = { content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]; isError?: boolean };
-type Call = (path: string, body: BodyInit, contentType?: string) => Promise<Response>;
+type Call = (path: string, body: string) => Promise<Response>;
 
 const shared = {
   prompt: { type: 'string', description: 'What to draw (or, for edits, what to change). Quote any exact text.' },
@@ -31,12 +31,11 @@ export const TOOLS = [
 function routerCall(env: Env): Call {
   const codexHome = env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
   const base = (env.CODEX_ROUTER_URL || 'http://127.0.0.1:3468/v1').replace(/\/$/, '');
-  return async (path, body, contentType) => {
+  return async (path, body) => {
     const auth: unknown = await Bun.file(join(codexHome, 'auth.json')).json();
     const tokens = isRecord(auth) && isRecord(auth.tokens) ? auth.tokens : {};
     if (typeof tokens.access_token !== 'string' || typeof tokens.account_id !== 'string') throw new Error('Codex is not signed in with ChatGPT');
-    const headers: Record<string, string> = { authorization: `Bearer ${tokens.access_token}`, 'chatgpt-account-id': tokens.account_id };
-    if (contentType) headers['content-type'] = contentType;
+    const headers: Record<string, string> = { authorization: `Bearer ${tokens.access_token}`, 'chatgpt-account-id': tokens.account_id, 'content-type': 'application/json' };
     return fetch(`${base}/${path}`, { method: 'POST', headers, body, signal: AbortSignal.timeout(600_000) });
   };
 }
@@ -82,21 +81,21 @@ export async function runTool(name: string, args: Record<string, unknown>, env: 
     if (name === 'generate_image') {
       const n = args.n ?? 1;
       if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 4) throw new Error('n must be an integer from 1 to 4');
-      return await save(await call('images/generations', JSON.stringify({ model: MODEL, prompt: args.prompt, size, quality, n }), 'application/json'), dir);
+      return await save(await call('images/generations', JSON.stringify({ model: MODEL, prompt: args.prompt, size, quality, n })), dir);
     }
     if (name === 'edit_image') {
       const paths = args.image_paths;
       if (!Array.isArray(paths) || !paths.length || paths.some(path => typeof path !== 'string')) throw new Error('image_paths must list local image files');
-      const form = new FormData();
-      form.set('model', MODEL); form.set('prompt', args.prompt); form.set('size', size); form.set('quality', quality);
+      const images: { image_url: string }[] = [];
       for (const path of paths as string[]) {
         const type = MIME[extname(path).toLowerCase()];
         if (!type) throw new Error(`Unsupported image type: ${basename(path)}`);
         const file = Bun.file(path);
         if (!(await file.exists())) throw new Error(`No such file: ${path}`);
-        form.append('image[]', new File([await file.arrayBuffer()], basename(path), { type }));
+        images.push({ image_url: `data:${type};base64,${Buffer.from(await file.arrayBuffer()).toString('base64')}` });
       }
-      return await save(await call('images/edits', form), dir);
+      // The ChatGPT image route refuses multipart uploads; it takes JSON with inline images.
+      return await save(await call('images/edits', JSON.stringify({ model: MODEL, prompt: args.prompt, images, size, quality })), dir);
     }
     throw new Error(`Unknown tool: ${name}`);
   } catch (error) {
