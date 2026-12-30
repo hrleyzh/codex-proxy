@@ -40,7 +40,8 @@ export function scriptedSdk(options: { email?: string; userId?: string; models?:
   const record = (operation: string, fields: JsonRecord = {}) => events.push({ operation, ...fields });
   const sdk: CursorSdk = {
     Cursor: { me: async () => { record('me'); return state.me(); }, models: { list: async () => { record('models'); return state.models(); } } },
-    JsonlLocalAgentStore: class { constructor(readonly rootDir: string) {} },
+    JsonlLocalAgentStore: class { readonly agents = {}; readonly checkpoints = {}; readonly runs = {}; readonly runEvents = {}; constructor(readonly rootDir: string) {} },
+    composeLocalAgentStore: parts => parts,
     emptyFs: () => ({ empty: true }),
     Agent: {
       async create(created: JsonRecord): Promise<SdkAgent> {
