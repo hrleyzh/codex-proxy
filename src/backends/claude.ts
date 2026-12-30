@@ -216,6 +216,10 @@ export async function claudeMessages(request: ResponsesRequest, keyFor: (name: s
         const body = (await blocks(item.content, false, signal)).map(block => block.text ?? '').join('\n');
         add('user', text(body && `<${item.role}>\n${body}\n</${item.role}>`));
       } else add('user', await blocks(item.content, false, signal));
+    } else if (type === 'web_search_call') {
+      // The provider ran it inside the assistant's turn and the answer holds what it found. Printed as
+      // JSON it would read as something the user typed.
+      continue;
     } else if (type !== 'reasoning' && !item.encrypted_content) {
       // Reasoning and other encrypted items belong to another provider; anything else readable stays as text.
       add('user', text(JSON.stringify(item)));
@@ -583,6 +587,10 @@ export class ClaudeAccount {
         } else if (event.type === 'content_block_stop' && block) {
           block.done = true;
           if (block.type === 'text') textCalls.flush();
+          if (block.type === 'web_search_tool_result') {
+            const [search] = claudeWebSearches([...content.filter(use => use?.id === block.tool_use_id), block]);
+            if (search) sink?.search?.(search);
+          }
           // A finished call goes to Codex now, so it starts running while Claude writes the next one.
           if (block.type === 'tool_use' && typeof block.name === 'string') {
             block.call = codexToolCall(byKey, block.name, String(block.partial || '{}'), typeof block.id === 'string' ? block.id : undefined);

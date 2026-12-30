@@ -94,6 +94,9 @@ export type OutputSink = {
   text(delta: string): void;
   reasoning?(delta: string): void;
   call?(call: ToolCall): void;
+  /** A finished provider-run search, in the order it ran. Codex takes the last message of a turn as its
+   * answer, so a search reported after the answer would hide it. */
+  search?(search: WebSearch): void;
   readonly started: boolean;
   /** Finalize and snapshot the exact ordered items exposed to the client, for continuation identity. */
   snapshot?(): OutputItem[];
