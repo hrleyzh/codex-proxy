@@ -3,8 +3,8 @@ import { enqueueBounded, byteStrategy } from './buffer';
 import { cancelReader } from './stream';
 import { randomId } from '../json';
 import { logSafe } from '../log';
-import { itemEvents, responseObject, toolCallRenderer } from './output';
-import { EMPTY_OUTPUT, type OutputItem, type OutputSink, type ResponsesBody, type ResponseObject, type ToolCall } from './types';
+import { itemEvents, responseObject, toolCallRenderer, webSearchItem } from './output';
+import { EMPTY_OUTPUT, type OutputItem, type OutputSink, type ResponsesBody, type ResponseObject, type ToolCall, type WebSearch } from './types';
 type Event = Record<string, unknown>;
 
 /** The placeholder envelope progress frames carry before any backend output exists. */
@@ -31,7 +31,7 @@ const textOf = (item: OutputItem | undefined): string => {
   return typeof part === 'object' && part !== null && typeof (part as { text?: unknown }).text === 'string' ? (part as { text: string }).text : '';
 };
 
-type Streamed = { index: number; kind: 'message' | 'reasoning' | 'call'; item: OutputItem; text: string };
+type Streamed = { index: number; kind: 'message' | 'reasoning' | 'call' | 'search'; item: OutputItem; text: string };
 
 // Local backends stream the turn into Codex as it is written, the way OpenAI streams it: thinking as a
 // reasoning item, text as message items, and each tool call as soon as it is complete (Codex starts it
@@ -103,6 +103,14 @@ export async function pendingResponse(request: ResponsesBody,
     if (phase) close();
   };
   const textParser = new AssistantText(appendText);
+  const whole = (kind: 'call' | 'search', item: OutputItem) => {
+    textParser.flush();
+    close();
+    const entry: Streamed = { index: streamed.length, kind, item, text: '' };
+    streamed.push(entry);
+    reached = true;
+    for (const event of itemEvents(item, entry.index)) send(event);
+  };
   let receivedText = '';
   const receiveText = (delta: string) => { receivedText += delta; textParser.push(delta); };
   // A closed socket stops the turn; the backend sees it through the signal.
@@ -125,13 +133,9 @@ export async function pendingResponse(request: ResponsesBody,
       let item: OutputItem;
       // A call the router cannot render (bad computer or search arguments) waits for the final output, which reports it.
       try { item = (renderCall ??= toolCallRenderer(request))(call); } catch { return; }
-      textParser.flush();
-      close();
-      const entry: Streamed = { index: streamed.length, kind: 'call', item, text: '' };
-      streamed.push(entry);
-      reached = true;
-      for (const event of itemEvents(item, entry.index)) send(event);
+      whole('call', item);
     }),
+    search: guarded((search: WebSearch) => whole('search', webSearchItem(search))),
   };
 
   try {
@@ -152,7 +156,9 @@ export async function pendingResponse(request: ResponsesBody,
       }
       close();
       const calls = new Set(streamed.filter(entry => entry.kind === 'call').map(entry => entry.item.call_id));
-      const rest = output.filter(item => item.type !== 'message' && !(item.call_id !== undefined && calls.has(item.call_id)));
+      let searches = streamed.filter(entry => entry.kind === 'search').length;
+      const rest = output.filter(item => item.type !== 'message' && !(item.call_id !== undefined && calls.has(item.call_id)) &&
+        !(item.type === 'web_search_call' && searches-- > 0));
       output = [...streamed.map(entry => entry.item), ...rest];
     }
     const response = { ...generated, output, id: empty.id, created_at: empty.created_at };

@@ -6,6 +6,8 @@ import { ClaudeAccount, ThinkingReplay, claudeBackend, claudeMessages, claudeWeb
 import { ClaudeUsageLimitError } from '../src/backends/claude-limits';
 import { adaptRequest, type BackendError, estimateVisibleTokens, UsageLookupError } from '../src/backends/contract';
 import type { JsonRecord } from '../src/json';
+import { responseObject } from '../src/protocol/output';
+import { pendingResponse } from '../src/protocol/pending';
 import type { ResponsesRequest } from '../src/protocol/types';
 import { compactRequest } from '../src/router/capsule';
 import { ProxyTransportError } from '../src/transport';
@@ -479,6 +481,26 @@ test('an OpenAI web_search runs as Anthropic web search and returns web_search_c
   // A forced search the model skipped fails the turn instead of answering from memory.
   anthropic.state.replies.push(() => anthropicStream([{ type: 'text', text: 'from memory' }]));
   await expect(claude.run(hello({ tools: [], web_search: 'forced' }))).rejects.toThrow('without the web search');
+});
+
+test('searches stream where they ran, so the answer stays the last item, and history never shows them as user text', async () => {
+  const search = (id: string, query: string) => [
+    { type: 'server_tool_use', id, name: 'web_search', input: { query } },
+    { type: 'web_search_tool_result', tool_use_id: id, content: [{ type: 'web_search_result', url: `https://example.org/${id}`, title: id }] },
+  ];
+  anthropic.state.replies.push(() => anthropicStream([{ type: 'text', text: 'Checking.' }, ...search('s1', 'one'), ...search('s2', 'two'), { type: 'text', text: 'The answer.' }]));
+  const { account: claude } = account();
+  const request = hello({ tools: [], web_search: 'forced' });
+  const events: JsonRecord[] = [];
+  const signal = new AbortController().signal;
+  const response = await pendingResponse(request, async (inner, sink) => responseObject(request, await claude.run(request, inner, sink)), signal, event => events.push(event));
+  const shape = (item: any) => item.action?.query ?? item.content[0].text;
+  expect(response.output.map(shape)).toEqual(['Checking.', 'one', 'two', 'The answer.']);
+  expect(events.filter(event => event.type === 'response.output_item.done').map(event => [event.output_index, shape(event.item)])).toEqual([[0, 'Checking.'], [1, 'one'], [2, 'two'], [3, 'The answer.']]);
+
+  anthropic.state.replies.push(() => anthropicStream([{ type: 'text', text: 'ok' }]));
+  await claude.run(hello({ tools: [], input: [{ role: 'user', content: 'q' }, ...response.output, { role: 'user', content: 'next' }] as any }));
+  expect((sent(1).messages as any[]).map(turn => [turn.role, turn.content.map((block: any) => block.text)])).toEqual([['user', ['q']], ['assistant', ['Checking.', 'The answer.']], ['user', ['next']]]);
 });
 
 test('the bounded replay cache keeps active history ahead of idle calls', () => {

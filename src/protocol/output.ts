@@ -2,7 +2,7 @@
 import { randomId } from '../json';
 import { assistantText } from './assistant-text';
 import { COMPUTER_TOOL_NAME, requestTools, TOOL_SEARCH_NAME, toolDescriptors } from './prompt';
-import type { OutputItem, ProxyOutput, ResponseObject, ResponseTool, StreamEvent, ToolCall } from './types';
+import type { OutputItem, ProxyOutput, ResponseObject, ResponseTool, StreamEvent, ToolCall, WebSearch } from './types';
 
 type RequestShape = { model?: unknown; tools?: ResponseTool[]; tool_choice?: unknown; parallel_tool_calls?: boolean; input?: unknown; text?: unknown };
 
@@ -45,13 +45,15 @@ function computerItem(call: ToolCall): OutputItem {
   };
 }
 
+export const webSearchItem = (search: WebSearch): OutputItem => ({
+  id: randomId('ws'),
+  type: 'web_search_call',
+  status: 'completed',
+  action: { type: 'search', query: search.query, sources: search.sources.map(source => ({ type: 'url', ...source })) },
+});
+
 function outputItems(request: RequestShape, output: ProxyOutput): OutputItem[] {
-  const items: OutputItem[] = (output.webSearches ?? []).map(search => ({
-    id: randomId('ws'),
-    type: 'web_search_call',
-    status: 'completed',
-    action: { type: 'search', query: search.query, sources: search.sources.map(source => ({ type: 'url', ...source })) },
-  }));
+  const items: OutputItem[] = (output.webSearches ?? []).map(webSearchItem);
   for (const part of assistantText(output.text)) {
     items.push({
       id: randomId('msg'),
