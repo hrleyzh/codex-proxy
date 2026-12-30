@@ -18,6 +18,7 @@ import type { OutputSink, ProxyOutput, ResponseInputItem, ResponsesBody, Respons
 import { abortable, ProxyTransportError, transportError } from '../transport';
 import { BackendError, CONTEXT_OVERFLOW_TEXT, contextOverflowError, estimateVisibleTokens, retryOnce, type SubscriptionBackend } from './contract';
 import { Admission } from './admission';
+import { MemoryCheckpoints } from './cursor-checkpoints';
 import { CUSTOM_TOOLS_PROVIDER, NativeRun, nativeToolList, toolResult, type ToolResult } from './cursor-native';
 
 const CURSOR_MODELS = {
@@ -48,13 +49,15 @@ const CURSOR_MODELS = {
 } as const;
 type CursorModel = keyof typeof CURSOR_MODELS;
 
+type AgentStore = { readonly agents: unknown; readonly checkpoints: unknown; readonly runs: unknown; readonly runEvents: unknown };
 /** The part of `@cursor/sdk` the router uses; tests supply a scripted one. */
 export type SdkRun = { readonly id: string; stream(): AsyncIterable<unknown>; wait(): Promise<unknown>; cancel(): Promise<void> };
 export type SdkAgent = { readonly agentId: string; send(message: unknown, options?: JsonRecord): Promise<SdkRun>; close(): void };
 export type CursorSdk = {
   Agent: { create(options: JsonRecord): Promise<SdkAgent> };
   Cursor: { me(options: { apiKey: string }): Promise<unknown>; models: { list(options: { apiKey: string }): Promise<unknown> } };
-  JsonlLocalAgentStore: new (rootDir: string) => unknown;
+  JsonlLocalAgentStore: new (rootDir: string) => AgentStore;
+  composeLocalAgentStore(parts: AgentStore): unknown;
   emptyFs(): unknown;
 };
 
@@ -563,12 +566,14 @@ class CursorRuntime {
     const dir = await mkdtemp(join(this.options.cwd, 'agent-'));
     liveDirs.add(dir);
     try {
+      const { agents, runs, runEvents } = new sdk.JsonlLocalAgentStore(join(dir, 'store'));
+      const store = sdk.composeLocalAgentStore({ agents, checkpoints: new MemoryCheckpoints(), runs, runEvents });
       const agent = await sdk.Agent.create({
         apiKey: key, model: this.lastSelection,
         // Only the MCP group is allowed, and its only tools are Codex's: no shell, edit, read, web or
         // subagent tool exists for this agent, and its file tree is empty and in memory.
         tools: ['mcp'], disallowedTools: ['task'],
-        local: { cwd: dir, settingSources: [], fs: sdk.emptyFs(), store: new sdk.JsonlLocalAgentStore(join(dir, 'store')) },
+        local: { cwd: dir, settingSources: [], fs: sdk.emptyFs(), store },
       }).catch((error: unknown) => { throw cursorFailure(error); });
       logSafe('cursor-agent-created', { ms: Math.round(performance.now() - started) });
       return { agent, dir };
